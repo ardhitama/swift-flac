@@ -46,6 +46,40 @@ public enum ApodizationWindow: Equatable, Hashable, Sendable {
         ]
     }
 
+    /// Curated high-leverage window set for long-stream ultra compression: captures
+    /// edge tapers, transient punchouts, and sub-block stationary windows at ~half the cost of `maxSet`.
+    public static func longUltraSet(blocksize: Int) -> [ApodizationWindow] {
+        var windows: [ApodizationWindow] = [
+            .rectangular,
+            .hann,
+            .blackmanHarris,
+            .nuttall,
+            .flattop,
+            .kaiserBessel(4.0),
+            .kaiserBessel(8.0),
+            .tukey(0.1),
+            .tukey(0.25),
+            .tukey(0.5),
+            .gauss(0.25),
+            .gauss(0.5),
+        ]
+        if blocksize >= 256 {
+            for idx in 0..<2 {
+                windows.append(.partialTukey(parts: 2, overlap: 0.1, partIndex: idx))
+                windows.append(.subdivideTukey(parts: 2, partIndex: idx))
+            }
+        }
+        if blocksize >= 512 {
+            for idx in 0..<3 {
+                windows.append(.punchoutTukey(parts: 3, overlap: 0.2, partIndex: idx))
+            }
+            for idx in 0..<4 {
+                windows.append(.punchoutTukey(parts: 4, overlap: 0.1, partIndex: idx))
+            }
+        }
+        return windows
+    }
+
     /// Broad window set for maximum/ultra compression.
     public static func maxSet(blocksize: Int) -> [ApodizationWindow] {
         var windows: [ApodizationWindow] = [
@@ -87,6 +121,7 @@ public enum ApodizationWindow: Equatable, Hashable, Sendable {
         if blocksize >= 512 {
             for idx in 0..<4 {
                 windows.append(.subdivideTukey(parts: 4, partIndex: idx))
+                windows.append(.punchoutTukey(parts: 4, overlap: 0.1, partIndex: idx))
             }
         }
         return windows

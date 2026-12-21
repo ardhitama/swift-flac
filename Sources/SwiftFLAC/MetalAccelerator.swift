@@ -399,12 +399,37 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
     }
     """
 
+    private final class BufferSlot {
+        var samplesBuf: MTLBuffer?
+        var candBuf: MTLBuffer?
+        var resBuf: MTLBuffer?
+        var invalidBuf: MTLBuffer?
+        var outBuf: MTLBuffer?
+
+        func ensure(_ slot: inout MTLBuffer?, device: MTLDevice, minBytes: Int, options: MTLResourceOptions) -> MTLBuffer? {
+            if let existing = slot, existing.length >= minBytes {
+                return existing
+            }
+            let cap = max(4096, nextPow2(minBytes))
+            guard let buf = device.makeBuffer(length: cap, options: options) else { return nil }
+            slot = buf
+            return buf
+        }
+
+        private func nextPow2(_ x: Int) -> Int {
+            var v = 1
+            while v < x { v <<= 1 }
+            return v
+        }
+    }
+
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let residualsPipeline: MTLComputePipelineState
     private let ricePipeline: MTLComputePipelineState
-    private let gpuSemaphore = DispatchSemaphore(value: 2)
+    private let gpuSemaphore = DispatchSemaphore(value: 4)
     private let lock = NSLock()
+    private var freeSlots: [BufferSlot] = (0..<4).map { _ in BufferSlot() }
     private var totalDispatches: Int = 0
 
     private init?() {
@@ -494,7 +519,15 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
         } else {
             gpuSemaphore.wait()
         }
-        defer { gpuSemaphore.signal() }
+        lock.lock()
+        let slot = freeSlots.removeLast()
+        lock.unlock()
+        defer {
+            lock.lock()
+            freeSlots.append(slot)
+            lock.unlock()
+            gpuSemaphore.signal()
+        }
         let n = samples.count
         let m = candidates.count
 
@@ -536,22 +569,29 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
             reserved: 0
         )
 
+        let samplesByteCount = n * MemoryLayout<Int32>.stride
+        let candByteCount = m * MemoryLayout<GPUCandidate>.stride
         let resByteCount = m * n * MemoryLayout<Int32>.stride
-        guard let samplesBuf = samples.withUnsafeBytes({
-                device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
-              }),
-              let candBuf = packed.withUnsafeBytes({
-                device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
-              }),
-              let resBuf = device.makeBuffer(length: resByteCount, options: .storageModePrivate),
-              let invalidBuf = device.makeBuffer(length: m * MemoryLayout<Int32>.stride, options: .storageModeShared),
-              let outBuf = device.makeBuffer(length: m * MemoryLayout<GPUResult>.stride, options: .storageModeShared),
+        let invalidByteCount = m * MemoryLayout<Int32>.stride
+        let outByteCount = m * MemoryLayout<GPUResult>.stride
+
+        guard let samplesBuf = slot.ensure(&slot.samplesBuf, device: device, minBytes: samplesByteCount, options: .storageModeShared),
+              let candBuf = slot.ensure(&slot.candBuf, device: device, minBytes: candByteCount, options: .storageModeShared),
+              let resBuf = slot.ensure(&slot.resBuf, device: device, minBytes: resByteCount, options: .storageModePrivate),
+              let invalidBuf = slot.ensure(&slot.invalidBuf, device: device, minBytes: invalidByteCount, options: .storageModeShared),
+              let outBuf = slot.ensure(&slot.outBuf, device: device, minBytes: outByteCount, options: .storageModeShared),
               let cmdBuf = commandQueue.makeCommandBuffer()
         else {
             return nil
         }
 
-        memset(invalidBuf.contents(), 0, m * MemoryLayout<Int32>.stride)
+        samples.withUnsafeBytes { raw in
+            if let src = raw.baseAddress { memcpy(samplesBuf.contents(), src, samplesByteCount) }
+        }
+        packed.withUnsafeBytes { raw in
+            if let src = raw.baseAddress { memcpy(candBuf.contents(), src, candByteCount) }
+        }
+        memset(invalidBuf.contents(), 0, invalidByteCount)
 
         guard let enc1 = cmdBuf.makeComputeCommandEncoder() else { return nil }
         enc1.setComputePipelineState(residualsPipeline)

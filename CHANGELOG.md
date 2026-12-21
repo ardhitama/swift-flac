@@ -2,6 +2,22 @@
 
 All notable changes to SwiftFLAC are documented in this file.
 
+## [1.0.3] - 2026-12-22
+
+### Added
+- **Rate-distortion precision, Box-Constrained QP & Box-Lattice quantization** (`LPC.swift`, `SubframeEncoder.swift`): closed-form $p^* \approx \frac{1}{2}\log_2(n G / 12)$ precision targeting, full legal `2...15`-bit QLP search, cyclic-CD convex Box-QP (`solveBoxQP`), and strict precision-box Cholesky/Fisher beam search (`roundWithCovarianceTopK(..., maxPrecision:)`) unlocking +1..+2 bits of QLP shift resolution at zero extra header cost.
+- **Exact Partitioned Rice-EM IRLS, Geometric-Mean 128-Sample IRLS & Cholesky-Whitened Quasi-Newton L-BFGS** (`LPC.swift`, `MLOptimizer.swift`): live partitioned `1 / 2^k` EM weights, geometric-mean fine-partition IRLS, Armijo-backtracking whitened L-BFGS, and direct Fisher-metric lattice quantization of converged non-L2 models.
+- **`O(1)` Prefix-Sum GLR Acoustic/Stereo Change-Point Detection & Coupled Phase-Slide Framing** (`MLOptimizer.swift`, `FLACEncoder.swift`): exact multi-channel biased-autocorrelation prefix sums locating spectral, transient, and stereo-mode shifts at 32-sample resolution, phase-locked power-of-2 partner nodes, interior split scanning, coupled phase-slide boundary shifting (`slideBoundariesOptimal`), and post-merge boundary nudging.
+- **Pitch-lag non-adjacent pairs, Nyquist-preserving `[+1, +2, +1]` triples, half-LSB shift-down, and backward order truncation** inside `LPCSolver.refineQuantized`, plus 4-part `punchoutTukey` windows and `longUltraSet` (`Windows.swift`).
+- **4-slot pooled Metal GPU compute buffer ring** (`MetalAccelerator.swift`), eliminating per-dispatch `MTLBuffer` allocations.
+
+### Improved
+- **New default `ultra` records everywhere** (library, CLI, and `SwiftFLAC.app`):
+  - Full 3m20s 16-bit commercial CD track (`Bye Bye Bye.m4a`, `26,831,982 B` ALAC): **`25,976,359 B`** in default `ultra` (**−90,355 B** vs `v1.0.2`, **−194,627 B / −0.74%** vs `flac --lax`, **−326,281 B / −1.24%** vs `flac -8`, **−3.19%** vs ALAC) and **`26,114,018 B`** in Core-Audio-verified `ultra --subset` (**−58,316 B** vs `v1.0.2`, beating non-subset `flac --lax` by **−56,968 B / −0.22%**!).
+  - 22-file benchmark: **`1,009,009 B`** in default `ultra` (**−20.71%** vs `flac -8`, **−9.88%** vs `flac --lax`, 14 macOS sounds down to **278,540 B**) and **`1,084,781 B`** in Core-Audio-verified `ultra --subset` (**−892 B** vs `v1.0.2`, **−3.12%** smaller than non-subset `flac --lax`).
+  - 24-bit/48 kHz harmonic proof: **40,742 B** vs `60,662 B` `flac -8` (**−32.8%**, `0 LSB` Gen 1 & Gen 2).
+- Expanded release test suite to **19/19 passing tests** including `boxQPAndLowPrecisionQuantizationAreValidAndBetterThanClip` and `whitenedLBFGSGeoMeanIRLSAndGLRChangePointsWork`.
+
 ## [1.0.2] - 2026-12-22
 
 ### Fixed

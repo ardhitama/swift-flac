@@ -730,3 +730,135 @@ func ultraKeepsTheSmallerFitAndVerifiesTheResult(blockSize: Int) throws {
         )
     }
 }
+
+@Test func boxQPAndLowPrecisionQuantizationAreValidAndBetterThanClip() throws {
+    // Construct a strongly oscillating harmonic + high-frequency rolloff signal where
+    // unconstrained order-16 covariance taps exceed 2.0, triggering Box-QP & Box-Lattice.
+    let n = 4096
+    var samples = [Int32](repeating: 0, count: n)
+    var rng: UInt64 = 0x5EED_CAFE
+    for i in 0..<n {
+        rng = rng &* 6364136223846793005 &+ 1442695040888963407
+        let noise = Double(Int32(bitPattern: UInt32(truncatingIfNeeded: rng >> 32))) / Double(Int32.max)
+        let t = Double(i) / 44_100.0
+        let s = sin(2.0 * .pi * 440.0 * t) * 14_000.0
+            + sin(2.0 * .pi * 1320.0 * t) * 6_000.0
+            + sin(2.0 * .pi * 3100.0 * t) * 3_500.0
+            + noise * 180.0
+        samples[i] = Int32(s.rounded())
+    }
+
+    let fit = samples.withUnsafeBufferPointer {
+        LPCSolver.covarianceFit(samples: $0, count: n, maxOrder: 16, accelMode: .accelerate)
+    }
+    let ord = 16
+    let unconst = fit.coeffsByOrder[ord - 1]
+    let prec = 6
+    let shift = 5
+    let scale = Double(1 << shift)
+    let lo = -Double(1 << (prec - 1)) / scale
+    let hi = Double((1 << (prec - 1)) - 1) / scale
+
+    let boxA = LPCSolver.solveBoxQP(
+        matrixA: fit.matrixA, stride: fit.rhsB.count, rhsB: fit.rhsB,
+        order: ord, initial: unconst, lo: lo, hi: hi, sweeps: 40
+    )
+    for v in boxA {
+        #expect(v >= lo - 1e-9 && v <= hi + 1e-9)
+    }
+
+    // Box-QP objective 0.5 a^T A a - b^T a must be <= naive clamped vector objective.
+    func quadObj(_ a: [Double]) -> Double {
+        let s = fit.rhsB.count
+        var q = 0.0
+        for i in 0..<ord {
+            q -= fit.rhsB[i] * a[i]
+            for j in 0..<ord {
+                let row = max(i, j), col = min(i, j)
+                q += 0.5 * a[i] * fit.matrixA[row * s + col] * a[j]
+            }
+        }
+        return q
+    }
+    let clipped = unconst.map { max(lo, min(hi, $0)) }
+    #expect(quadObj(boxA) <= quadObj(clipped) + 1e-6)
+
+    // Box-constrained lattice candidates must strictly respect signed `prec`-bit width.
+    let qList = LPCSolver.roundWithCovarianceTopK(
+        coeffs: boxA, shift: shift, factor: fit.factor, beamWidth: 16, topK: 4, maxPrecision: prec
+    )
+    #expect(!qList.isEmpty)
+    for qlp in qList {
+        #expect(qlp.precision <= prec)
+        let qmin = -Int32(1 << (qlp.precision - 1))
+        let qmax = Int32((1 << (qlp.precision - 1)) - 1)
+        for c in qlp.coeffs { #expect(c >= qmin && c <= qmax) }
+    }
+
+    // Precision 2..4 must be legal in LPCSolver.quantize and round-trip cleanly.
+    for p in 2...4 {
+        let q = LPCSolver.quantize(coeffs: unconst, precision: p)
+        #expect(q != nil)
+        if let q { #expect(q.precision == p) }
+    }
+}
+
+@Test func whitenedLBFGSGeoMeanIRLSAndGLRChangePointsWork() throws {
+    // 2-regime stereo signal with a sharp spectral + stereo-image transition at sample 16_384.
+    let n = 32_768
+    let cut = 16_384
+    var left = [Int32](repeating: 0, count: n)
+    var right = [Int32](repeating: 0, count: n)
+    for i in 0..<n {
+        let t = Double(i) / 44_100.0
+        if i < cut {
+            // Smooth correlated low-frequency harmonic (Mid-Side dominates).
+            let s = sin(2.0 * .pi * 220.0 * t) * 18_000.0 + sin(2.0 * .pi * 440.0 * t) * 5_000.0
+            left[i] = Int32(s.rounded())
+            right[i] = Int32((s * 0.96).rounded())
+        } else {
+            // Uncorrelated high-frequency dual-tone stereo burst (Independent dominates).
+            let sl = sin(2.0 * .pi * 2_400.0 * t) * 15_000.0 + sin(2.0 * .pi * 5_100.0 * t) * 7_000.0
+            let sr = cos(2.0 * .pi * 3_100.0 * t) * 16_000.0 - sin(2.0 * .pi * 6_300.0 * t) * 6_000.0
+            left[i] = Int32(sl.rounded())
+            right[i] = Int32(sr.rounded())
+        }
+    }
+    let audio = AudioBuffer(sampleRate: 44_100, bitsPerSample: 16, channels: [left, right])
+
+    // 1. O(1) Prefix-Sum GLR change-point detector must locate the transition within ±64 samples.
+    let glrPoints = MLOptimizer.detectGLRChangePoints(audio: audio, maxCount: 16, minSpacing: 256)
+    #expect(!glrPoints.isEmpty)
+    #expect(glrPoints.contains { abs($0 - cut) <= 64 }, "glrPoints=\(glrPoints)")
+
+    // 2. GeoMean-128 IRLS & Whitened L-BFGS on a mixed block produce valid finite models + Fisher factors.
+    let slice = Array(left[(cut - 2048)..<(cut + 2048)])
+    let fit = slice.withUnsafeBufferPointer {
+        LPCSolver.covarianceFit(samples: $0, count: slice.count, maxOrder: 16, accelMode: .accelerate)
+    }
+    let initC = fit.coeffsByOrder[15]
+    let geo = slice.withUnsafeBufferPointer {
+        LPCSolver.geometricMeanIRLS(samples: $0, count: slice.count, initialCoeffs: initC, partWidth: 128, iterations: 5)
+    }
+    #expect(geo != nil)
+    if let g = geo {
+        #expect(g.coeffs.count == 16)
+        #expect(g.coeffs.allSatisfy { $0.isFinite })
+        #expect(g.factor.count == 256)
+    }
+    let lbfgs = slice.withUnsafeBufferPointer {
+        MLOptimizer.optimizeLPCWhitenedLBFGS(
+            samples: $0, count: slice.count, initialCoeffs: initC,
+            choleskyFactor: fit.factor, partWidth: 128, steps: 12
+        )
+    }
+    #expect(!lbfgs.models.isEmpty)
+    #expect(lbfgs.fisherFactor != nil)
+    #expect(lbfgs.models[0].allSatisfy { $0.isFinite })
+
+    // 3. Full ultra round-trip must remain bit-exact with MD5 verification.
+    let (data, _) = FLACEncoder.encode(audio: audio, config: EncoderConfig(profile: .ultra))
+    let decoded = try FLACDecoder.decode(data: data, verifyMD5: true)
+    #expect(decoded.md5Verified)
+    #expect(decoded.audio.channels == audio.channels)
+}

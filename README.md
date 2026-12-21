@@ -26,7 +26,7 @@ We synthesize a 24-bit / 48 kHz stereo harmonic wave ($A_3 = 220\text{ Hz}$ plus
 - **Peak Signal-to-Noise Ratio:** `∞ dB` (`RMS Error = 0.000000`)
 - **Spectral & Phase Delta:** `0.000000 dB` magnitude error and `0.000000°` phase error across all `8,192` FFT bins ($0 \to 24\text{ kHz}$ Nyquist) down to the 24-bit floor (`-144.5 dBFS`)
 - **Cryptographic Identity:** `SHA-256(PCM_in) == SHA-256(Gen 1 libFLAC) == SHA-256(Gen 2 libFLAC)` and matching `STREAMINFO` MD5
-- **Bonus:** `swift-flac` compressed the 24-bit harmonic test signal to **`40,908 B` vs `60,662 B` for `flac -8`** (**32.6% smaller**)
+- **Bonus:** `swift-flac` compressed the 24-bit harmonic test signal to **`40,742 B` vs `60,662 B` for `flac -8`** (**32.8% smaller**)
 
 ![Harmonic Sound-Wave & Fourier Verification](assets/proof_harmonic_correctness.png)
 
@@ -47,29 +47,38 @@ Real audio isn't polite enough to stay stationary. This composite wave transitio
 
 The same 22 WAV files contain 6,208,744 bytes of integer PCM. They include eight synthetic signals and 14 macOS system sounds. On an Apple M4 Pro, the default ML and automatic hardware settings produced the following results.
 
-| Profile | Previous (`3ceab56`) | Current | Bytes saved |
+| Profile | `v1.0.2` | `v1.0.3` (Current) | Bytes saved |
 | --- | ---: | ---: | ---: |
-| `ultra` | 1,010,609 | **1,009,056** | 1,553 |
-| `ultra --subset` | 1,091,383 | **1,085,673** | 5,710 |
+| `ultra` | 1,009,056 | **1,009,009** | 47 |
+| `ultra --subset` | 1,085,673 | **1,084,781** | 892 |
 
 The default profile used **20.71% fewer bytes** than `flac -8` and **9.88% fewer** than the exhaustive reference run. Savings depend on the audio.
 
 | Input | `flac -8` | `flac --lax` | `ultra --subset` | `ultra` | vs `flac -8` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `harmonics_stereo` | 78,466 | 50,345 | 49,171 | **44,594** | -43.17% |
-| `multitone_12` | 88,503 | 77,577 | 87,135 | **68,949** | -22.09% |
-| `chirp_sweep` | 85,107 | 67,498 | 57,314 | **53,115** | -37.59% |
-| `silence_bursts` | 6,851 | 6,673 | 2,160 | **1,530** | -77.67% |
-| `pink_stereo` | 289,345 | 289,207 | 286,557 | **286,062** | -1.13% |
-| `plucked_chords` | 89,549 | 82,204 | 81,482 | **77,133** | -13.87% |
-| `wasted_24bit` | 208,061 | 145,149 | 136,895 | **110,645** | -46.82% |
+| `harmonics_stereo` | 78,466 | 50,345 | 49,138 | **44,558** | -43.21% |
+| `multitone_12` | 88,503 | 77,577 | 87,137 | **68,969** | -22.07% |
+| `chirp_sweep` | 85,107 | 67,498 | 56,665 | **53,170** | -37.53% |
+| `silence_bursts` | 6,851 | 6,673 | 2,188 | **1,530** | -77.67% |
+| `pink_stereo` | 289,345 | 289,207 | 286,551 | **286,064** | -1.13% |
+| `plucked_chords` | 89,549 | 82,204 | 81,524 | **77,280** | -13.70% |
+| `wasted_24bit` | 208,061 | 145,149 | 136,894 | **110,645** | -46.82% |
 | `white_noise` | 88,415 | 88,415 | 88,334 | **88,253** | -0.18% |
-| 14 macOS sounds | 338,285 | 312,600 | 296,625 | **278,775** | -17.59% |
-| **Total** | 1,272,582 | 1,119,668 | 1,085,673 | **1,009,056** | -20.71% |
+| 14 macOS sounds | 338,285 | 312,600 | 296,350 | **278,540** | -17.66% |
+| **Total** | 1,272,582 | 1,119,668 | 1,084,781 | **1,009,009** | -20.71% |
 
-Reference sizes use `flac` (`59fa340`) with `-8 --no-padding` and `-8 -e -p -l 32 -r 15 --lax --no-padding`. Each of the 44 Swift outputs passed native verification and `flac -t`. Decoding with `flac -d` and FFmpeg 9.0 reproduced every PCM sample. All 22 subset streams also passed Core Audio (`afconvert`).
+On a full-length 3m20s 16-bit/44.1 kHz commercial CD track (`8,837,640` stereo frames, `35,350,560 B` PCM, `26,831,982 B` ALAC):
 
-The [earlier benchmark chart](assets/proof_benchmark.png) records the previous encoder and includes examples of FLAC-to-FLAC recompression.
+| Encoder | Size | vs ALAC | vs `flac -8` | vs `flac --lax` |
+| --- | ---: | ---: | ---: | ---: |
+| `flac -8` | 26,302,640 B | -1.97% | — | +0.50% |
+| `flac --lax` (`-8 -e -p -l 32 -r 15 --lax`) | 26,170,986 B | -2.46% | -0.50% | — |
+| `swift-flac ultra --subset` (Core Audio verified) | **26,114,018 B** | **-2.68%** | **-0.72%** | **-0.22%** |
+| `swift-flac ultra` (default) | **25,976,359 B** | **-3.19%** | **-1.24%** | **-0.74%** |
+
+Reference sizes use `flac` (`59fa340`) with `-8 --no-padding` and `-8 -e -p -l 32 -r 15 --lax --no-padding`. Every Swift output passed native verification and `flac -t`. Decoding with `flac -d` and FFmpeg 9.0 reproduced every PCM sample. All subset streams (including the full 3m20s track) also passed Apple Core Audio (`afconvert`) bit-exact PCM verification.
+
+![Archival Compression & FLAC -> FLAC Benchmark](assets/proof_benchmark.png)
 
 ---
 
@@ -175,16 +184,15 @@ assert(decoded.md5Verified && decoded.audio.channels == loaded.audio.channels)
 - **Apple Silicon Hardware Acceleration** ([HardwareAcceleration.swift](Sources/SwiftFLAC/HardwareAcceleration.swift), [MetalAccelerator.swift](Sources/SwiftFLAC/MetalAccelerator.swift)):
   - **Accelerate / AMX:** cached apodization windows, `vDSP_vmulD` / `vDSP_dotprD` autocorrelation, `vDSP_convD` residuals, and L1-tiled `cblas_dsyrk` / `cblas_dgemv` weighted normal equations.
   - **NEON SIMD:** `SIMD4<Int64>` exact integer LPC residuals and `SIMD4<Int32>` / `SIMD4<UInt32>` partitioned Rice/Rice2 scoring.
-  - Metal computes integer LPC residuals and exact Rice/Rice2 bit costs. A 256-thread group shares the work for up to four partitions. Larger partition counts use a SIMD group per partition, or one lane per short partition. For identical quantized coefficients, the tests compare GPU cost and validity with the CPU. Floating-point model fitting can select different predictors across backends.
+  - Metal computes integer LPC residuals and exact Rice/Rice2 bit costs using a 4-slot pooled unified-memory buffer ring (zero per-dispatch `MTLBuffer` allocations). A 256-thread group shares the work for up to four partitions. Larger partition counts use a SIMD group per partition, or one lane per short partition. For identical quantized coefficients, the tests compare GPU cost and validity with the CPU. Floating-point model fitting can select different predictors across backends.
 - **Differentiable & ML LPC Optimization** ([MLOptimizer.swift](Sources/SwiftFLAC/MLOptimizer.swift)):
-  - **Cholesky-whitened Adam:** transforms LPC coordinates via $z = L^T a$ (dropping condition number from $10^{11}$ to $1$) to directly minimize a smooth surrogate of FLAC's exact partitioned-Rice / escape negative log-likelihood, returning a converged Rice-Fisher Cholesky factor $L_W$ for Fisher-metric lattice quantization.
-  - **Spectral & Stereo Change-Point Detection:** sliding-window AR error and stereo-coherence anchors fed straight into variable-blocksize DP.
+  - **Cholesky-whitened Quasi-Newton L-BFGS & Adam:** transforms LPC coordinates via $z = L^T a$ (dropping condition number from $10^{11}$ to $1$) to directly minimize the smooth geometric-mean partitioned-Rice / escape negative log-likelihood (with Armijo backtracking line search), returning a converged Rice-Fisher normal system $(A_W, b_W, L_W)$ for Fisher-metric Box-QP and lattice quantization.
+  - **`O(1)` Prefix-Sum GLR & Spectral/Stereo Change-Point Detection:** exact multi-channel biased-autocorrelation prefix sums compute multi-scale Generalized Likelihood Ratio bit-gain peaks at 32-sample resolution across `L, R, M, S`, feeding phase-locked power-of-2 partner nodes into variable-blocksize DP.
   - **Pluggable `MLAdvisor` Protocol:** built-in statistical `AdaptiveMLAdvisor` plus `CoreMLAdvisor` for custom `.mlmodelc` / `.mlpackage` models running on ANE/GPU/CPU.
 - **Multi-Plan Segmentation & Exact Quantization** ([FLACEncoder.swift](Sources/SwiftFLAC/FLACEncoder.swift), [LPC.swift](Sources/SwiftFLAC/LPC.swift), [SubframeEncoder.swift](Sources/SwiftFLAC/SubframeEncoder.swift)):
-  - `max` and `ultra` recombine frames from fixed and variable plans with a shortest-path search. It includes frame headers, sample numbers, byte alignment and CRCs. A separate search around frequent plateaus tries short subset blocks on an eight-sample grid.
-  - LPC predictors with extra zero taps can store a few large initial errors as warm-up samples. Shortening trailing zero runs can save header bits. Both choices are scored with the actual residual partitions.
-  - With ML enabled, `ultra` refits the selected blocks, tracks Rice cost during optimization and tries a wider range of coefficient shifts. At 16,384 samples and above, it also compares the standard scalar fit against the wider search. The smaller payload wins separately for each frame. The additional search increases encoding time.
-  - Combines windowed autocorrelation, Burg, exact single-pass Cholesky covariance, Tikhonov-regularized covariance, partition-aware IRLS, low-shift (`0..3`) covariance & Rice-Fisher multi-beam lattice search, and joint header+residual coordinate descent.
+  - `max` and `ultra` combine multi-grid DP, interior split scanning, **coupled phase-slide boundary shifting** (sliding both endpoints of a frame together to lock its Rice partition comb onto musical beat/transient phase without sacrificing `trailingZeroBitCount`), multi-scale boundary nudging, adjacent merging, and global shortest-path DAG recombination across all cached subframes.
+  - **Rate-Distortion Precision, Box-Constrained QP & Box-Lattice Quantization:** computes closed-form optimal QLP precision $p^* \approx \frac{1}{2}\log_2(n G / 12)$, searches the full legal `2...15`-bit range, and solves exact convex box-constrained least squares $\min_{a \in [L, U]^p} \frac{1}{2} a^T A_W a - b_W^T a$ inside `[-2^{P-1}, 2^{P-1}-1]` before running box-constrained Cholesky/Fisher beam search so higher QLP shifts (+1..+2 bits tap resolution) are unlocked at zero extra header cost.
+  - Combines windowed autocorrelation (including 4-part `punchoutTukey` windows), Burg, exact single-pass Cholesky covariance, Tikhonov-regularized covariance, exact partitioned Rice-EM & geometric-mean 128-sample IRLS, pitch-lag non-adjacent pair & Nyquist-preserving triple coordinate descent, half-LSB shift trials, and backward order truncation.
 - **Pure-Swift RFC 9639 Decoder** ([FLACDecoder.swift](Sources/SwiftFLAC/FLACDecoder.swift)):
   - Full 4–32 bit, 1–8 channel decoding (including 33-bit stereo side subframes, wasted bits, fixed & variable block sizes, CONSTANT/VERBATIM/FIXED/LPC subframes, Rice/Rice2/escape partitions, CRC-8, CRC-16, and STREAMINFO MD5 verification).
 

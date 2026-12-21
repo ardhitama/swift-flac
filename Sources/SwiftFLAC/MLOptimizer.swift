@@ -319,6 +319,15 @@ public enum MLOptimizer {
     public struct GradientLPCResult: Sendable {
         public let models: [[Double]]
         public let fisherFactor: [Double]?
+        public let matrixA: [Double]
+        public let rhsB: [Double]
+
+        public init(models: [[Double]], fisherFactor: [Double]?, matrixA: [Double] = [], rhsB: [Double] = []) {
+            self.models = models
+            self.fisherFactor = fisherFactor
+            self.matrixA = matrixA
+            self.rhsB = rhsB
+        }
     }
 
     /// Optimizes continuous LPC coefficients directly for a smooth differentiable surrogate of
@@ -627,6 +636,8 @@ public enum MLOptimizer {
         // Compute converged Rice-Fisher weighted Cholesky factor L_W = chol(X^T diag(w) X)
         // using AMX `cblas_dsyrk` so lattice quantization rounds in the exact Rice-entropy metric!
         var fisherFactor: [Double]? = nil
+        var fisherA: [Double] = []
+        var fisherB: [Double] = []
         let _ = xd.withUnsafeBufferPointer { xPtr in
             bestA.withUnsafeBufferPointer { cPtr in
                 HardwareAccel.computeFloatPredictionResiduals(
@@ -668,12 +679,261 @@ public enum MLOptimizer {
         }
         if let solved = LPCSolver.solveSPDWithFactor(matrix: A, rhs: b, order: p) {
             fisherFactor = solved.factor
+            fisherA = A
+            fisherB = b
             if solved.x.reduce(0.0, { max($0, abs($1)) }) <= 200.0 {
                 models.append(solved.x)
             }
         }
 
-        return GradientLPCResult(models: models, fisherFactor: fisherFactor)
+        return GradientLPCResult(models: models, fisherFactor: fisherFactor, matrixA: fisherA, rhsB: fisherB)
+    }
+
+    /// Cholesky-whitened Quasi-Newton L-BFGS (m=6) directly minimizing the smooth geometric-mean
+    /// partitioned-Rice NLL `F(z) = sum_m |P_m| * ln((1/|P_m|) * sum_{i in P_m} sqrt(r_i^2 + eps^2))`
+    /// with Armijo backtracking line search. Guarantees monotonic descent with zero LR tuning and
+    /// produces a converged Rice-Fisher `(matrixA, rhsB, fisherFactor)` for Box-QP & lattice quantization.
+    public static func optimizeLPCWhitenedLBFGS(
+        samples: UnsafeBufferPointer<Int32>,
+        count n: Int,
+        initialCoeffs: [Double],
+        choleskyFactor: [Double],
+        partWidth: Int = 128,
+        steps: Int = 16,
+        accelMode: AccelerationMode = .auto
+    ) -> GradientLPCResult {
+        let p = initialCoeffs.count
+        let rCount = n - p
+        let stride = Int(Double(choleskyFactor.count).squareRoot())
+        guard p >= 2, rCount >= 64, steps >= 3,
+              stride >= p, choleskyFactor.count == stride * stride,
+              let sBase = samples.baseAddress
+        else {
+            return GradientLPCResult(models: [], fisherFactor: nil)
+        }
+        for i in 0..<p {
+            let d = choleskyFactor[i * stride + i]
+            if d <= 1e-12 || !d.isFinite { return GradientLPCResult(models: [], fisherFactor: nil) }
+        }
+
+        var xd = [Double](repeating: 0, count: n)
+        for i in 0..<n { xd[i] = Double(sBase[i]) }
+
+        func toZ(_ a: [Double]) -> [Double] {
+            var z = [Double](repeating: 0, count: p)
+            for i in 0..<p {
+                var s = 0.0
+                for k in i..<p { s += choleskyFactor[k * stride + i] * a[k] }
+                z[i] = s
+            }
+            return z
+        }
+        func fromZ(_ z: [Double]) -> [Double]? {
+            var a = [Double](repeating: 0, count: p)
+            for i in Swift.stride(from: p - 1, through: 0, by: -1) {
+                var s = z[i]
+                for k in (i + 1)..<p { s -= choleskyFactor[k * stride + i] * a[k] }
+                let v = s / choleskyFactor[i * stride + i]
+                if !v.isFinite { return nil }
+                a[i] = v
+            }
+            return a
+        }
+        func whitenGrad(_ ga: [Double]) -> [Double] {
+            var gz = [Double](repeating: 0, count: p)
+            for i in 0..<p {
+                var s = ga[i]
+                for k in 0..<i { s -= choleskyFactor[i * stride + k] * gz[k] }
+                gz[i] = s / choleskyFactor[i * stride + i]
+            }
+            return gz
+        }
+
+        var signedRes = [Double](repeating: 0, count: rCount)
+        var absRes = [Double](repeating: 0, count: rCount)
+        var dLoss = [Double](repeating: 0, count: rCount)
+        var gradA = [Double](repeating: 0, count: p)
+
+        let pw = max(32, min(partWidth, max(32, n / 2)))
+        let partCount = max(1, (n + pw - 1) / pw)
+        let initAbsSum = xd.withUnsafeBufferPointer { xp in
+            initialCoeffs.withUnsafeBufferPointer { cp in
+                HardwareAccel.computeFloatPredictionResiduals(
+                    x: xp.baseAddress!, count: n, coeffs: cp.baseAddress!, order: p,
+                    residuals: &signedRes, absResiduals: &absRes, mode: accelMode
+                )
+            }
+        }
+        let initMean = initAbsSum / Double(rCount)
+        guard initMean > 1e-4 else { return GradientLPCResult(models: [], fisherFactor: nil) }
+        let eps = max(0.5, min(4.0, initMean * 0.04))
+        let eps2 = eps * eps
+        let floorMean = max(1.0, initMean * 0.04)
+
+        func evalObjAndGrad(_ a: [Double]) -> (loss: Double, gz: [Double]) {
+            _ = xd.withUnsafeBufferPointer { xp in
+                a.withUnsafeBufferPointer { cp in
+                    HardwareAccel.computeFloatPredictionResiduals(
+                        x: xp.baseAddress!, count: n, coeffs: cp.baseAddress!, order: p,
+                        residuals: &signedRes, absResiduals: &absRes, mode: accelMode
+                    )
+                }
+            }
+            var totalLoss = 0.0
+            for m in 0..<partCount {
+                let lo = max(0, m * pw - p)
+                let hi = min(rCount, (m + 1) * pw - p)
+                guard hi > lo else { continue }
+                let cnt = Double(hi - lo)
+                var segSum = 0.0
+                for idx in lo..<hi {
+                    let r = signedRes[idx]
+                    segSum += (r * r + eps2).squareRoot()
+                }
+                let meanS = max(floorMean, segSum / cnt)
+                totalLoss += cnt * log(meanS)
+                let invMean = 1.0 / meanS
+                for idx in lo..<hi {
+                    let r = signedRes[idx]
+                    dLoss[idx] = invMean * (r / (r * r + eps2).squareRoot())
+                }
+            }
+            xd.withUnsafeBufferPointer { xp in
+                dLoss.withUnsafeBufferPointer { dp in
+                    HardwareAccel.computeLagGradient(
+                        x: xp.baseAddress!, count: n, order: p,
+                        dLoss: dp.baseAddress!, into: &gradA, mode: accelMode
+                    )
+                }
+            }
+            return (totalLoss, whitenGrad(gradA))
+        }
+
+        var a = initialCoeffs
+        var z = toZ(a)
+        var (loss, g) = evalObjAndGrad(a)
+        var bestA = a
+        var bestLoss = loss
+
+        let mHist = 6
+        var sHist: [[Double]] = []
+        var yHist: [[Double]] = []
+        var rhoHist: [Double] = []
+
+        for _ in 0..<steps {
+            var q = g
+            let kCount = sHist.count
+            var alpha = [Double](repeating: 0, count: kCount)
+            for i in Swift.stride(from: kCount - 1, through: 0, by: -1) {
+                var dot = 0.0
+                for j in 0..<p { dot += sHist[i][j] * q[j] }
+                alpha[i] = rhoHist[i] * dot
+                for j in 0..<p { q[j] -= alpha[i] * yHist[i][j] }
+            }
+            let gamma: Double
+            if kCount > 0 {
+                var sy = 0.0, yy = 0.0
+                for j in 0..<p {
+                    sy += sHist[kCount - 1][j] * yHist[kCount - 1][j]
+                    yy += yHist[kCount - 1][j] * yHist[kCount - 1][j]
+                }
+                gamma = (yy > 1e-18 && sy > 0) ? (sy / yy) : 1.0
+            } else {
+                var gNormSq = 0.0
+                for j in 0..<p { gNormSq += g[j] * g[j] }
+                let scaleZ = Double(rCount).squareRoot() * initMean / Double(p).squareRoot()
+                gamma = gNormSq > 1e-12 ? (scaleZ * 0.05 / gNormSq.squareRoot()) : 1.0
+            }
+            var r = q.map { $0 * gamma }
+            for i in 0..<kCount {
+                var dot = 0.0
+                for j in 0..<p { dot += yHist[i][j] * r[j] }
+                let beta = rhoHist[i] * dot
+                for j in 0..<p { r[j] += sHist[i][j] * (alpha[i] - beta) }
+            }
+            var dg = 0.0
+            for j in 0..<p { dg -= r[j] * g[j] }
+            if !dg.isFinite || dg >= 0.0 { break }
+
+            var stepLen = 1.0
+            var accepted = false
+            var zNext = z
+            var aNext = a
+            var lossNext = loss
+            var gNext = g
+            for _ in 0..<7 {
+                for j in 0..<p { zNext[j] = z[j] - stepLen * r[j] }
+                if let candA = fromZ(zNext), candA.reduce(0.0, { max($0, abs($1)) }) <= 200.0 {
+                    let ev = evalObjAndGrad(candA)
+                    if ev.loss.isFinite && ev.loss <= loss + 1e-4 * stepLen * dg {
+                        aNext = candA; lossNext = ev.loss; gNext = ev.gz
+                        accepted = true
+                        break
+                    }
+                }
+                stepLen *= 0.4
+            }
+            if !accepted { break }
+
+            var sVec = [Double](repeating: 0, count: p)
+            var yVec = [Double](repeating: 0, count: p)
+            var sy = 0.0
+            for j in 0..<p {
+                sVec[j] = zNext[j] - z[j]
+                yVec[j] = gNext[j] - g[j]
+                sy += sVec[j] * yVec[j]
+            }
+            if sy > 1e-12 {
+                if sHist.count == mHist {
+                    sHist.removeFirst(); yHist.removeFirst(); rhoHist.removeFirst()
+                }
+                sHist.append(sVec); yHist.append(yVec); rhoHist.append(1.0 / sy)
+            }
+            z = zNext; a = aNext; loss = lossNext; g = gNext
+            if loss < bestLoss { bestLoss = loss; bestA = a }
+        }
+
+        // Build converged Fisher normal matrix + Cholesky factor at bestA.
+        _ = xd.withUnsafeBufferPointer { xp in
+            bestA.withUnsafeBufferPointer { cp in
+                HardwareAccel.computeFloatPredictionResiduals(
+                    x: xp.baseAddress!, count: n, coeffs: cp.baseAddress!, order: p,
+                    residuals: &signedRes, absResiduals: &absRes, mode: accelMode
+                )
+            }
+        }
+        var weights = [Double](repeating: 1.0, count: rCount)
+        for m in 0..<partCount {
+            let lo = max(0, m * pw - p)
+            let hi = min(rCount, (m + 1) * pw - p)
+            guard hi > lo else { continue }
+            var segSum = 0.0
+            for idx in lo..<hi { segSum += absRes[idx] }
+            let meanS = max(floorMean, segSum / Double(hi - lo))
+            let invMean = 1.0 / meanS
+            for idx in lo..<hi {
+                let rr = absRes[idx]
+                weights[idx] = invMean / (rr * rr + eps2).squareRoot()
+            }
+        }
+        var A = [Double](repeating: 0, count: p * p)
+        var b = [Double](repeating: 0, count: p)
+        xd.withUnsafeBufferPointer { xp in
+            weights.withUnsafeBufferPointer { wp in
+                HardwareAccel.accumulateWeightedNormalEquations(
+                    x: xp.baseAddress!, count: n, order: p, weights: wp.baseAddress!,
+                    matrixA: &A, rhsB: &b, mode: accelMode
+                )
+            }
+        }
+        var models = [bestA]
+        if let solved = LPCSolver.solveSPDWithFactor(matrix: A, rhs: b, order: p) {
+            if solved.x.reduce(0.0, { max($0, abs($1)) }) <= 200.0 && solved.x != bestA {
+                models.append(solved.x)
+            }
+            return GradientLPCResult(models: models, fisherFactor: solved.factor, matrixA: A, rhsB: b)
+        }
+        return GradientLPCResult(models: models, fisherFactor: nil)
     }
 
     /// Detects structural AR spectral regime transitions and stereo-correlation shifts across the audio
@@ -706,50 +966,88 @@ public enum MLOptimizer {
         }
 
         let hann = ApodizationWindow.hann.cachedWeights(count: win)
-        var scratch = [Double](repeating: 0, count: win)
-        var autoc = [Double](repeating: 0, count: arOrder + 1)
+        final class LockedDoubles: @unchecked Sendable {
+            private let lock = NSLock()
+            var logErr: [Double]
+            var lag1: [Double]
+            var lag2: [Double]
+            var sideRatio: [Double]
+            init(count: Int) {
+                logErr = [Double](repeating: 0, count: count)
+                lag1 = [Double](repeating: 0, count: count)
+                lag2 = [Double](repeating: 0, count: count)
+                sideRatio = [Double](repeating: 0, count: count)
+            }
+            func writeSlice(_ lo: Int, _ e: [Double], _ l1: [Double], _ l2: [Double], _ sr: [Double]) {
+                lock.lock()
+                for i in 0..<e.count {
+                    logErr[lo + i] = e[i]
+                    lag1[lo + i] = l1[i]
+                    lag2[lo + i] = l2[i]
+                    sideRatio[lo + i] = sr[i]
+                }
+                lock.unlock()
+            }
+        }
+        let features = LockedDoubles(count: numWins)
+        let workerCount = min(numWins, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        let chunk = (numWins + workerCount - 1) / workerCount
+        let monoSnap = mono
+        DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+            let lo = worker * chunk
+            let hi = min(numWins, lo + chunk)
+            guard lo < hi else { return }
+            let count = hi - lo
+            var localErr = [Double](repeating: 0, count: count)
+            var localLag1 = [Double](repeating: 0, count: count)
+            var localLag2 = [Double](repeating: 0, count: count)
+            var localSide = [Double](repeating: 0, count: count)
+            var scratch = [Double](repeating: 0, count: win)
+            var autoc = [Double](repeating: 0, count: arOrder + 1)
 
-        var logErr = [Double](repeating: 0, count: numWins)
-        var lag1 = [Double](repeating: 0, count: numWins)
-        var lag2 = [Double](repeating: 0, count: numWins)
-        var sideRatio = [Double](repeating: 0, count: numWins)
-
-        mono.withUnsafeBufferPointer { mPtr in
-            hann.withUnsafeBufferPointer { hPtr in
-                for w in 0..<numWins {
-                    let base = mPtr.baseAddress!.advanced(by: w * win)
-                    let slice = UnsafeBufferPointer(start: base, count: win)
-                    HardwareAccel.windowAndAutocorrelate(
-                        samples: slice, window: hPtr, count: win, maxLag: arOrder,
-                        windowedScratch: &scratch, into: &autoc, mode: accelMode
-                    )
-                    if autoc[0] > 1e-6 {
-                        let (_, errs) = LPCSolver.levinsonDurbin(autoc: autoc, maxOrder: arOrder)
-                        let e = max(1e-6, (errs.last ?? autoc[0]) / Double(win))
-                        logErr[w] = 0.5 * log2(e)
-                        lag1[w] = autoc[1] / autoc[0]
-                        lag2[w] = autoc[2] / autoc[0]
-                    }
-                    if chCount == 2 {
-                        let cL = audio.channels[0]
-                        let cR = audio.channels[1]
-                        var eSum = 1e-6
-                        var eDiff = 1e-6
-                        let lo = w * win
-                        let hi = lo + win
-                        for i in lo..<hi {
-                            let l = Double(cL[i])
-                            let r = Double(cR[i])
-                            let m = 0.5 * (l + r)
-                            let s = l - r
-                            eSum += m * m
-                            eDiff += s * s
+            monoSnap.withUnsafeBufferPointer { mPtr in
+                hann.withUnsafeBufferPointer { hPtr in
+                    for idx in 0..<count {
+                        let w = lo + idx
+                        let base = mPtr.baseAddress!.advanced(by: w * win)
+                        let slice = UnsafeBufferPointer(start: base, count: win)
+                        HardwareAccel.windowAndAutocorrelate(
+                            samples: slice, window: hPtr, count: win, maxLag: arOrder,
+                            windowedScratch: &scratch, into: &autoc, mode: accelMode
+                        )
+                        if autoc[0] > 1e-6 {
+                            let (_, errs) = LPCSolver.levinsonDurbin(autoc: autoc, maxOrder: arOrder)
+                            let e = max(1e-6, (errs.last ?? autoc[0]) / Double(win))
+                            localErr[idx] = 0.5 * log2(e)
+                            localLag1[idx] = autoc[1] / autoc[0]
+                            localLag2[idx] = autoc[2] / autoc[0]
                         }
-                        sideRatio[w] = 0.5 * log2(eDiff / eSum)
+                        if chCount == 2 {
+                            let cL = audio.channels[0]
+                            let cR = audio.channels[1]
+                            var eSum = 1e-6
+                            var eDiff = 1e-6
+                            let sLo = w * win
+                            let sHi = sLo + win
+                            for i in sLo..<sHi {
+                                let l = Double(cL[i])
+                                let r = Double(cR[i])
+                                let m = 0.5 * (l + r)
+                                let s = l - r
+                                eSum += m * m
+                                eDiff += s * s
+                            }
+                            localSide[idx] = 0.5 * log2(eDiff / eSum)
+                        }
                     }
                 }
             }
+            features.writeSlice(lo, localErr, localLag1, localLag2, localSide)
         }
+        let logErr = features.logErr
+        let lag1 = features.lag1
+        let lag2 = features.lag2
+        let sideRatio = features.sideRatio
 
         // Compute joint spectral + energy + stereo-image divergence between adjacent windows.
         var peaks: [(pos: Int, score: Double)] = []
@@ -783,6 +1081,285 @@ public enum MLOptimizer {
             if chosen.count >= maxCount { break }
             if chosen.allSatisfy({ abs($0 - p.pos) >= 512 }) {
                 chosen.append(p.pos)
+            }
+        }
+        return chosen.sorted()
+    }
+
+    /// Multi-channel `O(1)` prefix-sum Generalized Likelihood Ratio (GLR) change-point detector.
+    /// Precomputes autocorrelation prefix sums on 32-sample micro-blocks across `L, R, M, S` (or mono),
+    /// then scores exact multi-scale (`W = 512, 1024, 2048`) split bit-gains
+    /// `GLR(t) = B([t-W, t+W)) - B([t-W, t)) - B([t, t+W))` at 32-sample resolution in `O(N)` time.
+    /// Catches spectral, transient, and stereo-image switches missed by amplitude-ratio onset detectors.
+    public static func detectGLRChangePoints(
+        audio: AudioBuffer,
+        maxCount: Int,
+        minSpacing: Int = 256
+    ) -> [Int] {
+        let total = audio.frameCount
+        let hop = 32
+        let pOrd = 10
+        let numHops = total / hop
+        guard numHops >= 64, maxCount > 0 else { return [] }
+
+        let chCount = audio.channelCount
+        let sigCount = (chCount == 2) ? 4 : 1
+
+        // Compute block-level lag sums for each 32-sample hop in parallel (O(N * pOrd), low RAM).
+        final class BlockSumsBox: @unchecked Sendable {
+            let lock = NSLock()
+            var data: [Double] // layout: [sig * (numHops + 1) * (pOrd + 1) + h * (pOrd + 1) + lag]
+            init(count: Int) { data = [Double](repeating: 0, count: count) }
+            func writeChunk(sig: Int, hLo: Int, hHi: Int, strideLag: Int, strideSig: Int, buf: [Double]) {
+                lock.lock()
+                let base = sig * strideSig + (hLo + 1) * strideLag
+                for i in 0..<buf.count { data[base + i] = buf[i] }
+                lock.unlock()
+            }
+        }
+
+        let strideLag = pOrd + 1
+        let strideSig = (numHops + 1) * strideLag
+        let box = BlockSumsBox(count: sigCount * strideSig)
+
+        let workerCount = min(numHops, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        let chunkHops = (numHops + workerCount - 1) / workerCount
+
+        DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+            let hLo = worker * chunkHops
+            let hHi = min(numHops, hLo + chunkHops)
+            guard hLo < hHi else { return }
+            let countH = hHi - hLo
+
+            let sStart = max(0, hLo * hop - pOrd)
+            let sEnd = hHi * hop
+            let sLen = sEnd - sStart
+            var sigBuf = [[Double]](repeating: [Double](repeating: 0, count: sLen), count: sigCount)
+
+            if chCount == 2 {
+                let cL = audio.channels[0]
+                let cR = audio.channels[1]
+                for i in 0..<sLen {
+                    let idx = sStart + i
+                    let li = Int64(cL[idx])
+                    let ri = Int64(cR[idx])
+                    sigBuf[0][i] = Double(li)
+                    sigBuf[1][i] = Double(ri)
+                    sigBuf[2][i] = Double((li &+ ri) >> 1)
+                    sigBuf[3][i] = Double(li &- ri)
+                }
+            } else if chCount == 1 {
+                let c0 = audio.channels[0]
+                for i in 0..<sLen { sigBuf[0][i] = Double(c0[sStart + i]) }
+            } else {
+                let inv = 1.0 / Double(chCount)
+                for ch in 0..<chCount {
+                    let c = audio.channels[ch]
+                    for i in 0..<sLen { sigBuf[0][i] += Double(c[sStart + i]) * inv }
+                }
+            }
+
+            for sig in 0..<sigCount {
+                var out = [Double](repeating: 0, count: countH * strideLag)
+                let x = sigBuf[sig]
+                for hRel in 0..<countH {
+                    let gLo = (hLo + hRel) * hop
+                    let gHi = gLo + hop
+                    let row = hRel * strideLag
+                    for lag in 0...pOrd {
+                        let iStart = max(gLo, lag)
+                        var sum = 0.0
+                        var idx = iStart
+                        while idx < gHi {
+                            let loc = idx - sStart
+                            sum += x[loc] * x[loc - lag]
+                            idx += 1
+                        }
+                        out[row + lag] = sum
+                    }
+                }
+                box.writeChunk(sig: sig, hLo: hLo, hHi: hHi, strideLag: strideLag, strideSig: strideSig, buf: out)
+            }
+        }
+
+        // Convert hop sums to prefix sums in O(numHops * pOrd * sigCount) (~1 ms!).
+        var pref = box.data
+        for sig in 0..<sigCount {
+            let sigBase = sig * strideSig
+            for h in 1...numHops {
+                let cur = sigBase + h * strideLag
+                let prev = cur - strideLag
+                for lag in 0...pOrd {
+                    pref[cur + lag] += pref[prev + lag]
+                }
+            }
+        }
+
+        // Score multi-scale GLR split gain at every 32-sample hop in parallel!
+        let prefSnap = pref
+        final class ScoresBox: @unchecked Sendable {
+            let lock = NSLock()
+            var scores: [Double]
+            init(count: Int) { scores = [Double](repeating: 0, count: count) }
+            func writeSlice(_ lo: Int, _ vals: [Double]) {
+                lock.lock()
+                for i in 0..<vals.count { scores[lo + i] = vals[i] }
+                lock.unlock()
+            }
+        }
+        let scoresBox = ScoresBox(count: numHops)
+        let evalLo = 16
+        let evalHi = numHops - 16
+        let evalCount = max(0, evalHi - evalLo)
+        guard evalCount > 0 else { return [] }
+        let sWorkers = min(evalCount, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        let sChunk = (evalCount + sWorkers - 1) / sWorkers
+
+        DispatchQueue.concurrentPerform(iterations: sWorkers) { worker in
+            let wLo = evalLo + worker * sChunk
+            let wHi = min(evalHi, wLo + sChunk)
+            guard wLo < wHi else { return }
+            var local = [Double](repeating: 0, count: wHi - wLo)
+            var autoc = [Double](repeating: 0, count: pOrd + 1)
+
+            @inline(__always)
+            func sampleVal(sig: Int, index: Int) -> Double {
+                if chCount == 2 {
+                    let li = Int64(audio.channels[0][index])
+                    let ri = Int64(audio.channels[1][index])
+                    switch sig {
+                    case 0: return Double(li)
+                    case 1: return Double(ri)
+                    case 2: return Double((li &+ ri) >> 1)
+                    default: return Double(li &- ri)
+                    }
+                } else if chCount == 1 {
+                    return Double(audio.channels[0][index])
+                } else {
+                    var acc = 0.0
+                    for ch in 0..<chCount { acc += Double(audio.channels[ch][index]) }
+                    return acc / Double(chCount)
+                }
+            }
+
+            @inline(__always)
+            func arBits(sig: Int, hS: Int, hE: Int) -> Double {
+                let sIdx = hS * hop
+                let len = (hE - hS) * hop
+                guard len > pOrd + 4 else { return 0.0 }
+                let sBase = sig * strideSig + hS * strideLag
+                let eBase = sig * strideSig + hE * strideLag
+                autoc[0] = prefSnap[eBase] - prefSnap[sBase]
+                guard autoc[0] > 1e-6 else { return 0.0 }
+                // Subtract the `lag` cross-boundary products `[sIdx ..< sIdx + lag)` so `autoc[0...pOrd]`
+                // is the EXACT biased autocorrelation of `x[sIdx ..< eIdx]` (guaranteed PSD Toeplitz!).
+                var border = [Double](repeating: 0, count: 2 * pOrd)
+                let bLo = max(0, sIdx - pOrd)
+                let bHi = min(total, sIdx + pOrd)
+                for k in bLo..<bHi {
+                    border[k - (sIdx - pOrd)] = sampleVal(sig: sig, index: k)
+                }
+                for lag in 1...pOrd {
+                    var leak = 0.0
+                    let startI = max(sIdx, lag)
+                    let endI = sIdx + lag
+                    if startI < endI {
+                        var i = startI
+                        while i < endI {
+                            let off = i - (sIdx - pOrd)
+                            leak += border[off] * border[off - lag]
+                            i += 1
+                        }
+                    }
+                    autoc[lag] = (prefSnap[eBase + lag] - prefSnap[sBase + lag]) - leak
+                }
+                // Tiny diagonal loading keeps Levinson-Durbin well-conditioned on pure noiseless sinusoids.
+                autoc[0] *= 1.00001
+                // Inline Levinson-Durbin error recurrence (no array allocations!).
+                var err = autoc[0]
+                var a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0
+                var a5 = 0.0, a6 = 0.0, a7 = 0.0, a8 = 0.0, a9 = 0.0
+                var p0 = 0.0, p1 = 0.0, p2 = 0.0, p3 = 0.0, p4 = 0.0
+                var p5 = 0.0, p6 = 0.0, p7 = 0.0, p8 = 0.0, p9 = 0.0
+                for ord in 1...pOrd {
+                    var sum = autoc[ord]
+                    if ord > 1 { sum -= p0 * autoc[ord - 1] }
+                    if ord > 2 { sum -= p1 * autoc[ord - 2] }
+                    if ord > 3 { sum -= p2 * autoc[ord - 3] }
+                    if ord > 4 { sum -= p3 * autoc[ord - 4] }
+                    if ord > 5 { sum -= p4 * autoc[ord - 5] }
+                    if ord > 6 { sum -= p5 * autoc[ord - 6] }
+                    if ord > 7 { sum -= p6 * autoc[ord - 7] }
+                    if ord > 8 { sum -= p7 * autoc[ord - 8] }
+                    if ord > 9 { sum -= p8 * autoc[ord - 9] }
+                    let r = sum / err
+                    if !r.isFinite || abs(r) >= 0.999999 { break }
+                    let k = ord - 1
+                    // Update a[0..<ord]
+                    switch k {
+                    case 0: a0 = r
+                    case 1: a0 = p0 - r * p0; a1 = r
+                    case 2: a0 = p0 - r * p1; a1 = p1 - r * p0; a2 = r
+                    case 3: a0 = p0 - r * p2; a1 = p1 - r * p1; a2 = p2 - r * p0; a3 = r
+                    case 4: a0 = p0 - r * p3; a1 = p1 - r * p2; a2 = p2 - r * p1; a3 = p3 - r * p0; a4 = r
+                    case 5: a0 = p0 - r * p4; a1 = p1 - r * p3; a2 = p2 - r * p2; a3 = p3 - r * p1; a4 = p4 - r * p0; a5 = r
+                    case 6: a0 = p0 - r * p5; a1 = p1 - r * p4; a2 = p2 - r * p3; a3 = p3 - r * p2; a4 = p4 - r * p1; a5 = p5 - r * p0; a6 = r
+                    case 7: a0 = p0 - r * p6; a1 = p1 - r * p5; a2 = p2 - r * p4; a3 = p3 - r * p3; a4 = p4 - r * p2; a5 = p5 - r * p1; a6 = p6 - r * p0; a7 = r
+                    case 8: a0 = p0 - r * p7; a1 = p1 - r * p6; a2 = p2 - r * p5; a3 = p3 - r * p4; a4 = p4 - r * p3; a5 = p5 - r * p2; a6 = p6 - r * p1; a7 = p7 - r * p0; a8 = r
+                    default: a0 = p0 - r * p8; a1 = p1 - r * p7; a2 = p2 - r * p6; a3 = p3 - r * p5; a4 = p4 - r * p4; a5 = p5 - r * p3; a6 = p6 - r * p2; a7 = p7 - r * p1; a8 = p8 - r * p0; a9 = r
+                    }
+                    err *= (1.0 - r * r)
+                    if err <= 1e-9 || !err.isFinite { break }
+                    p0 = a0; p1 = a1; p2 = a2; p3 = a3; p4 = a4; p5 = a5; p6 = a6; p7 = a7; p8 = a8; p9 = a9
+                }
+                _ = p9
+                let meanErr = max(1e-6, err / Double(len))
+                return Double(len) * (0.5 * log2(meanErr) + 0.72134752)
+            }
+
+            @inline(__always)
+            func jointBits(hS: Int, hE: Int) -> Double {
+                if sigCount == 4 {
+                    let bL = arBits(sig: 0, hS: hS, hE: hE)
+                    let bR = arBits(sig: 1, hS: hS, hE: hE)
+                    let bM = arBits(sig: 2, hS: hS, hE: hE)
+                    let bS = arBits(sig: 3, hS: hS, hE: hE)
+                    return min(min(bL + bR, bL + bS), min(bS + bR, bM + bS))
+                }
+                return arBits(sig: 0, hS: hS, hE: hE)
+            }
+
+            for h in wLo..<wHi {
+                var bestGain = 0.0
+                for wHops in [16, 32, 64] { // 512, 1024, 2048 samples on each side
+                    if h >= wHops && h + wHops <= numHops {
+                        let gain = jointBits(hS: h - wHops, hE: h + wHops)
+                            - (jointBits(hS: h - wHops, hE: h) + jointBits(hS: h, hE: h + wHops))
+                        if gain > bestGain { bestGain = gain }
+                    }
+                }
+                local[h - wLo] = bestGain
+            }
+            scoresBox.writeSlice(wLo, local)
+        }
+
+        let scores = scoresBox.scores
+        // Header + QLP break-even for splitting a stereo/mono block is ~300-600 bits; keep peaks above 300/160 bits.
+        let minGain = (chCount == 2) ? 300.0 : 160.0
+        var peaks: [(pos: Int, gain: Double)] = []
+        for h in (evalLo + 1)..<(evalHi - 1) {
+            let s = scores[h]
+            if s >= minGain && s >= scores[h - 1] && s >= scores[h + 1] {
+                peaks.append((h * hop, s))
+            }
+        }
+        peaks.sort { $0.gain > $1.gain }
+        var chosen: [Int] = []
+        chosen.reserveCapacity(min(maxCount, peaks.count))
+        for pk in peaks {
+            if chosen.count >= maxCount { break }
+            if chosen.allSatisfy({ abs($0 - pk.pos) >= minSpacing }) {
+                chosen.append(pk.pos)
             }
         }
         return chosen.sorted()

@@ -1296,15 +1296,15 @@ private func buildBenchmarkProof(
 ) throws -> [FlacToFlacProofRow] {
     // Verified 22-file benchmark numbers from README.md (6,208,744 B PCM on Apple M4 Pro).
     let rows: [BenchmarkRow] = [
-        BenchmarkRow(name: "22-File Total", flac8: 1_272_582, flacLax: 1_119_668, swiftSubset: 1_091_383, swiftUltra: 1_010_609),
-        BenchmarkRow(name: "14 macOS Sounds", flac8: 338_285, flacLax: 312_600, swiftSubset: 296_774, swiftUltra: 279_025),
-        BenchmarkRow(name: "wasted_24bit", flac8: 208_061, flacLax: 145_149, swiftSubset: 141_985, swiftUltra: 111_472),
-        BenchmarkRow(name: "harmonics_stereo", flac8: 78_466, flacLax: 50_345, swiftSubset: 49_197, swiftUltra: 44_599),
-        BenchmarkRow(name: "chirp_sweep", flac8: 85_107, flacLax: 67_498, swiftSubset: 57_646, swiftUltra: 53_566),
-        BenchmarkRow(name: "multitone_12", flac8: 88_503, flacLax: 77_577, swiftSubset: 87_157, swiftUltra: 68_951),
-        BenchmarkRow(name: "plucked_chords", flac8: 89_549, flacLax: 82_204, swiftSubset: 81_491, swiftUltra: 77_146),
+        BenchmarkRow(name: "22-File Total", flac8: 1_272_582, flacLax: 1_119_668, swiftSubset: 1_084_781, swiftUltra: 1_009_009),
+        BenchmarkRow(name: "14 macOS Sounds", flac8: 338_285, flacLax: 312_600, swiftSubset: 296_350, swiftUltra: 278_540),
+        BenchmarkRow(name: "wasted_24bit", flac8: 208_061, flacLax: 145_149, swiftSubset: 136_894, swiftUltra: 110_645),
+        BenchmarkRow(name: "harmonics_stereo", flac8: 78_466, flacLax: 50_345, swiftSubset: 49_138, swiftUltra: 44_558),
+        BenchmarkRow(name: "chirp_sweep", flac8: 85_107, flacLax: 67_498, swiftSubset: 56_665, swiftUltra: 53_170),
+        BenchmarkRow(name: "multitone_12", flac8: 88_503, flacLax: 77_577, swiftSubset: 87_137, swiftUltra: 68_969),
+        BenchmarkRow(name: "plucked_chords", flac8: 89_549, flacLax: 82_204, swiftSubset: 81_524, swiftUltra: 77_280),
         BenchmarkRow(name: "silence_bursts", flac8: 6_851, flacLax: 6_673, swiftSubset: 2_188, swiftUltra: 1_530),
-        BenchmarkRow(name: "pink_stereo", flac8: 289_345, flacLax: 289_207, swiftSubset: 286_611, swiftUltra: 286_067),
+        BenchmarkRow(name: "pink_stereo", flac8: 289_345, flacLax: 289_207, swiftSubset: 286_551, swiftUltra: 286_064),
     ]
 
     // Run LIVE FLAC -> FLAC re-compression proofs on optional benchmark directory (SWIFT_FLAC_BENCH_REF_DIR) or synthesized acoustic waves.
@@ -1369,9 +1369,9 @@ private func buildBenchmarkProof(
     let cardGap: CGFloat = 14
     let cardW = (W - padX * 2 - cardGap * 3) / 4
     let kpis: [(String, String, String, RGB)] = [
-        ("VS FLAC -8 (DEFAULT ULTRA)", "−20.59%", "1,272,582 B → 1,010,609 B", ProofPalette.gold),
-        ("VS FLAC --LAX (EXHAUSTIVE)", "−9.74%", "1,119,668 B → 1,010,609 B", ProofPalette.goldBright),
-        ("CORE AUDIO --SUBSET", "−14.24%", "1,091,383 B (beats flac --lax)", ProofPalette.infoBlue),
+        ("VS FLAC -8 (DEFAULT ULTRA)", "−20.71%", "1,272,582 B → 1,009,009 B", ProofPalette.gold),
+        ("VS FLAC --LAX (EXHAUSTIVE)", "−9.88%", "1,119,668 B → 1,009,009 B", ProofPalette.goldBright),
+        ("CORE AUDIO --SUBSET", "−14.76%", "1,084,781 B (beats flac --lax)", ProofPalette.infoBlue),
         ("LOSSLESS VERIFICATION", "100.0%", "libFLAC · FFmpeg · Core Audio", ProofPalette.positive),
     ]
     for (idx, kpi) in kpis.enumerated() {

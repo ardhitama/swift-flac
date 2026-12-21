@@ -388,21 +388,90 @@ public enum LPCSolver {
         return out
     }
 
-    /// Round in the metric of the input samples (or weighted Fisher metric). For a coefficient
-    /// error e and the lag matrix X, the added prediction energy is ||X e||².
-    /// XᵀX = LLᵀ, so we score ||Lᵀ e||² one tap at a time from the oldest sample back and return
-    /// up to `topK` distinct low-energy quantized paths so exact Rice bit cost picks the winner.
+    /// Solves exact box-constrained weighted least squares `min_{a in [lo, hi]^p} 0.5 a^T A a - b^T a`
+    /// via cyclic coordinate descent on the precomputed `p x p` SPD normal matrix `A`.
+    /// Enables higher FLAC QLP shift (2x-4x finer tap resolution) or tighter precision (-order header bits)
+    /// by optimally redistributing tap clipping across all correlated lags in the signal/Fisher metric.
+    static func solveBoxQP(
+        matrixA: [Double],
+        stride: Int,
+        rhsB: [Double],
+        order p: Int,
+        initial: [Double],
+        lo: Double,
+        hi: Double,
+        sweeps: Int = 32
+    ) -> [Double] {
+        guard p >= 1, stride >= p, matrixA.count >= stride * p, rhsB.count >= p, initial.count >= p else {
+            return initial
+        }
+        var a = [Double](repeating: 0, count: p)
+        var diag = [Double](repeating: 0, count: p)
+        var trace = 0.0
+        for i in 0..<p {
+            a[i] = max(lo, min(hi, initial[i]))
+            let d = matrixA[i * stride + i]
+            diag[i] = d
+            trace += d
+        }
+        guard trace > 0.0 && trace.isFinite else { return a }
+        let reg = max(1e-12, trace * 1e-12 / Double(p))
+        for i in 0..<p { diag[i] += reg }
+
+        var symA = [Double](repeating: 0, count: p * p)
+        for i in 0..<p {
+            for j in 0...i {
+                let v = matrixA[i * stride + j] + (i == j ? reg : 0.0)
+                symA[i * p + j] = v
+                symA[j * p + i] = v
+            }
+        }
+
+        for _ in 0..<sweeps {
+            var maxDiff = 0.0
+            for i in 0..<p {
+                let row = i * p
+                var sum = rhsB[i]
+                var j = 0
+                while j < i {
+                    sum -= symA[row + j] * a[j]
+                    j += 1
+                }
+                j = i + 1
+                while j < p {
+                    sum -= symA[row + j] * a[j]
+                    j += 1
+                }
+                let next = max(lo, min(hi, sum / diag[i]))
+                let diff = abs(next - a[i])
+                if diff > maxDiff { maxDiff = diff }
+                a[i] = next
+            }
+            if maxDiff < 1e-6 { break }
+        }
+        return a
+    }
+
+    /// Round in the metric of the input samples (or weighted Fisher metric), with an optional
+    /// strict signed `maxPrecision` box `[-2^(P-1), 2^(P-1) - 1]` enforced directly inside the
+    /// Cholesky beam search so clamped taps are compensated on all remaining lags.
     static func roundWithCovarianceTopK(
         coeffs: [Double],
         shift: Int,
         factor: [Double],
         beamWidth: Int,
-        topK: Int = 1
+        topK: Int = 1,
+        maxPrecision: Int = 15
     ) -> [QuantizedLPC] {
         let order = coeffs.count
         let stride = Int(Double(factor.count).squareRoot())
         guard beamWidth > 0, topK > 0, order > 0, stride >= order, factor.count == stride * stride,
+              maxPrecision >= 1 && maxPrecision <= 15, shift >= 0 && shift <= 15,
               factor[(order - 1) * (stride + 1)] > 0 else { return [] }
+        let qmax = (1 << (maxPrecision - 1)) - 1
+        let qmin = -(1 << (maxPrecision - 1))
+        let qminD = Double(qmin)
+        let qmaxD = Double(qmax)
         let scale = Double(1 << shift)
         var target = [Double](repeating: 0, count: order)
         for i in 0..<order { target[i] = coeffs[i] * scale }
@@ -440,9 +509,9 @@ public enum LPCSolver {
                     }
                     let center = target[i] - error * invDiag
                     guard center.isFinite else { continue }
-                    let nearest = Int(max(-16384.0, min(16383.0, center.rounded())))
-                    let loQ = max(-16384, nearest - radius)
-                    let hiQ = min(16383, nearest + radius)
+                    let nearest = Int(max(qminD, min(qmaxD, center.rounded())))
+                    let loQ = max(qmin, nearest - radius)
+                    let hiQ = min(qmax, nearest + radius)
                     let baseEnergy = curEnergy[index]
 
                     var q = loQ
@@ -538,7 +607,7 @@ public enum LPCSolver {
         for k in 0..<pathCount {
             let base = k * order
             let taps = Array(curTaps[base..<(base + order)])
-            let q = compactQuantized(QuantizedLPC(order: order, precision: 15, shift: shift, coeffs: taps))
+            let q = compactQuantized(QuantizedLPC(order: order, precision: maxPrecision, shift: shift, coeffs: taps))
             if !q.coeffs.allSatisfy({ $0 == 0 }) && seen.insert(q).inserted {
                 results.append(q)
             }
@@ -575,24 +644,29 @@ public enum LPCSolver {
     }
 
     /// Iteratively Reweighted Least Squares (IRLS) approximating minimum partitioned-Rice bitrate:
-    /// combines global L1, exact FLAC power-of-2 partition-scale-normalized L1, and local Cauchy weights.
-    /// Uses Accelerate/AMX tiled `cblas_dsyrk` when enabled and returns the converged weighted Cholesky factor
-    /// for Fisher-metric lattice quantization.
+    /// combines global L1, exact FLAC partition-scale-normalized L1 (`1 / (2^k_m * sqrt(r^2 + eps^2))`
+    /// refreshed from live `RiceCoder.optimize` partitions), and geometric-mean fine-partition weights.
+    /// Uses Accelerate/AMX tiled `cblas_dsyrk` when enabled and returns the converged weighted normal
+    /// equations `(matrixA, rhsB)` and Cholesky factor `weightedFactor` for Box-QP & Fisher-metric quantization.
     public static func irlsWithFactor(
         samples: UnsafeBufferPointer<Int32>,
         count n: Int,
         initialCoeffs: [Double],
         iterations: Int = 5,
         partitionOrder: Int? = nil,
+        maxPartitionOrder: Int = 10,
+        allowEscape: Bool = true,
         accelMode: AccelerationMode = .auto
-    ) -> (models: [[Double]], weightedFactor: [Double]?) {
+    ) -> (models: [[Double]], weightedFactor: [Double]?, matrixA: [Double], rhsB: [Double]) {
         let p = initialCoeffs.count
-        guard p >= 1 && n > p + 4, let sBase = samples.baseAddress else { return ([], nil) }
+        guard p >= 1 && n > p + 4, let sBase = samples.baseAddress else { return ([], nil, [], []) }
 
         var coeffs = initialCoeffs
         var results: [[Double]] = []
-        results.reserveCapacity(iterations)
+        results.reserveCapacity(iterations + 1)
         var lastFactor: [Double]? = nil
+        var lastA: [Double] = []
+        var lastB: [Double] = []
 
         var xd = [Double](repeating: 0, count: n)
         for i in 0..<n { xd[i] = Double(sBase[i]) }
@@ -600,11 +674,12 @@ public enum LPCSolver {
         let rCount = n - p
         var signedRes = [Double](repeating: 0, count: rCount)
         var res = [Double](repeating: 0, count: rCount)
+        var intRes = [Int32](repeating: 0, count: rCount)
         var weights = [Double](repeating: 0, count: rCount)
         var A = [Double](repeating: 0, count: p * p)
         var b = [Double](repeating: 0, count: p)
 
-        // Use exact FLAC power-of-2 partition boundaries when an active partition order is known.
+        // Fine geometric-mean segment layout (power-of-2 aligned to FLAC partition grid when possible).
         let useFlacPartitions: Bool
         let partWidth: Int
         let segSize: Int
@@ -617,7 +692,7 @@ public enum LPCSolver {
         } else {
             useFlacPartitions = false
             partWidth = 0
-            segSize = max(32, min(128, rCount / 8))
+            segSize = max(64, min(128, rCount / 8))
             segCount = (rCount + segSize - 1) / segSize
         }
         var segScale = [Double](repeating: 1.0, count: segCount)
@@ -639,45 +714,89 @@ public enum LPCSolver {
             let meanAbs = absSum / Double(rCount)
             if meanAbs <= 1e-6 { break }
 
-            // Compute per-segment / per-FLAC-partition local scale so quiet partitions get equal bit-rate weight.
-            if iter >= 2 && segCount >= 2 {
-                if useFlacPartitions {
-                    for s in 0..<segCount {
-                        let lo = max(0, s * partWidth - p)
-                        let hi = (s + 1) * partWidth - p
-                        var segSum = 0.0
-                        for idx in lo..<hi { segSum += res[idx] }
-                        segScale[s] = max(1.0, max(meanAbs * 0.04, segSum / Double(max(1, hi - lo))))
+            // Compute exact Rice-EM weights on late iterations (iter >= 3), directly minimizing
+            // exact partitioned Rice bit cost sum_m sum_{i in P_m} |r_i| / 2^{k_m}.
+            var usedExactRiceEM = false
+            if iter >= 3 && rCount >= 64 {
+                var validInt = true
+                for i in 0..<rCount {
+                    let rv = signedRes[i].rounded(.up)
+                    if !rv.isFinite || rv <= Double(Int32.min) || rv > Double(Int32.max) {
+                        validInt = false
+                        break
                     }
-                } else {
-                    for s in 0..<segCount {
-                        let lo = s * segSize
-                        let hi = min(rCount, lo + segSize)
-                        var segSum = 0.0
-                        for idx in lo..<hi { segSum += res[idx] }
-                        segScale[s] = max(1.0, max(meanAbs * 0.04, segSum / Double(hi - lo)))
+                    intRes[i] = Int32(rv)
+                }
+                if validInt {
+                    let enc = intRes.withUnsafeBufferPointer {
+                        RiceCoder.optimize(
+                            residuals: $0, blocksize: n, predictorOrder: p,
+                            maxPartitionOrder: min(maxPartitionOrder, 10), allowEscape: allowEscape
+                        )
                     }
+                    let emCount = 1 << enc.partitionOrder
+                    let emWidth = n >> enc.partitionOrder
+                    let escParam = enc.isRice2 ? 31 : 15
+                    for m in 0..<emCount {
+                        let rp = enc.partitions[m]
+                        let lo = max(0, m * emWidth - p)
+                        let hi = (m + 1) * emWidth - p
+                        if rp.parameter == escParam {
+                            var segMax = 1.0
+                            for idx in lo..<hi { if res[idx] > segMax { segMax = res[idx] } }
+                            let invPeak = 1.0 / segMax
+                            for idx in lo..<hi {
+                                let u = res[idx] * invPeak
+                                weights[idx] = (0.2 + u * u) * invPeak
+                            }
+                        } else {
+                            let step = Double(1 << min(rp.parameter, 24))
+                            let eps = max(0.35, step * (iter < 5 ? 0.12 : 0.05))
+                            let eps2 = eps * eps
+                            let invStep = 1.0 / step
+                            for idx in lo..<hi {
+                                let r = res[idx]
+                                weights[idx] = invStep / (r * r + eps2).squareRoot()
+                            }
+                        }
+                    }
+                    usedExactRiceEM = true
                 }
             }
 
-            let globalEps = max(0.5, meanAbs * (iter == 0 ? 0.12 : 0.05))
-            if iter < 2 {
-                for rIdx in 0..<rCount {
-                    weights[rIdx] = 1.0 / (res[rIdx] + globalEps)
+            if !usedExactRiceEM {
+                // Compute per-segment / per-FLAC-partition local scale for geometric-mean L1.
+                if iter >= 1 && segCount >= 2 {
+                    if useFlacPartitions {
+                        for s in 0..<segCount {
+                            let lo = max(0, s * partWidth - p)
+                            let hi = (s + 1) * partWidth - p
+                            var segSum = 0.0
+                            for idx in lo..<hi { segSum += res[idx] }
+                            segScale[s] = max(1.0, max(meanAbs * 0.04, segSum / Double(max(1, hi - lo))))
+                        }
+                    } else {
+                        for s in 0..<segCount {
+                            let lo = s * segSize
+                            let hi = min(rCount, lo + segSize)
+                            var segSum = 0.0
+                            for idx in lo..<hi { segSum += res[idx] }
+                            segScale[s] = max(1.0, max(meanAbs * 0.04, segSum / Double(hi - lo)))
+                        }
+                    }
                 }
-            } else if iter < 4 {
-                for rIdx in 0..<rCount {
-                    let segIdx = useFlacPartitions ? ((rIdx + p) / partWidth) : (rIdx / segSize)
-                    let sig = segScale[min(segCount - 1, segIdx)]
-                    weights[rIdx] = 1.0 / (sig * (res[rIdx] + 0.12 * sig + 0.5))
-                }
-            } else {
-                for rIdx in 0..<rCount {
-                    let segIdx = useFlacPartitions ? ((rIdx + p) / partWidth) : (rIdx / segSize)
-                    let sig = segScale[min(segCount - 1, segIdx)]
-                    let eps = 0.25 * sig + 0.5
-                    let r = res[rIdx]
-                    weights[rIdx] = 1.0 / (r * r + eps * eps)
+
+                let globalEps = max(0.5, meanAbs * (iter == 0 ? 0.12 : 0.05))
+                if iter == 0 {
+                    for rIdx in 0..<rCount {
+                        weights[rIdx] = 1.0 / (res[rIdx] + globalEps)
+                    }
+                } else {
+                    for rIdx in 0..<rCount {
+                        let segIdx = useFlacPartitions ? ((rIdx + p) / partWidth) : (rIdx / segSize)
+                        let sig = segScale[min(segCount - 1, segIdx)]
+                        weights[rIdx] = 1.0 / (sig * (res[rIdx] + 0.10 * sig + 0.5))
+                    }
                 }
             }
 
@@ -700,10 +819,119 @@ public enum LPCSolver {
             if maxAbs > 200.0 { break }
             coeffs = solved.x
             lastFactor = solved.factor
+            lastA = A
+            lastB = b
             results.append(coeffs)
         }
 
-        return (results, lastFactor)
+        // Also run one independent Cauchy heavy-tail step as an extra candidate (for outlier/clipped
+        // blocks) WITHOUT overwriting the converged Rice-EM Fisher factor!
+        if iterations >= 5 && rCount >= 64 && !results.isEmpty {
+            let absSum = xd.withUnsafeBufferPointer { xPtr in
+                coeffs.withUnsafeBufferPointer { cPtr in
+                    HardwareAccel.computeFloatPredictionResiduals(
+                        x: xPtr.baseAddress!, count: n, coeffs: cPtr.baseAddress!, order: p,
+                        residuals: &signedRes, absResiduals: &res, mode: accelMode
+                    )
+                }
+            }
+            let meanAbs = absSum / Double(rCount)
+            if meanAbs > 1e-6 {
+                let eps = 0.25 * meanAbs + 0.5
+                let eps2 = eps * eps
+                for rIdx in 0..<rCount {
+                    let r = res[rIdx]
+                    weights[rIdx] = 1.0 / (r * r + eps2)
+                }
+                xd.withUnsafeBufferPointer { xPtr in
+                    weights.withUnsafeBufferPointer { wPtr in
+                        HardwareAccel.accumulateWeightedNormalEquations(
+                            x: xPtr.baseAddress!, count: n, order: p, weights: wPtr.baseAddress!,
+                            matrixA: &A, rhsB: &b, mode: accelMode
+                        )
+                    }
+                }
+                if let cauchySol = solveSPD(matrix: A, rhs: b, order: p),
+                   cauchySol.reduce(0.0, { max($0, abs($1)) }) <= 200.0 {
+                    results.append(cauchySol)
+                }
+            }
+        }
+
+        return (results, lastFactor, lastA, lastB)
+    }
+
+    /// Fine-partition Geometric-Mean IRLS minimizing `sum_m |P_m| * ln((1/|P_m|) * sum_{i in P_m} |r_i|)`
+    /// over fixed fine partitions (width 128), directly targeting deep Rice partitioning even when an
+    /// L2 seed initially won at partition_order 0..2.
+    static func geometricMeanIRLS(
+        samples: UnsafeBufferPointer<Int32>,
+        count n: Int,
+        initialCoeffs: [Double],
+        partWidth: Int = 128,
+        iterations: Int = 6,
+        accelMode: AccelerationMode = .auto
+    ) -> (coeffs: [Double], factor: [Double], matrixA: [Double], rhsB: [Double])? {
+        let p = initialCoeffs.count
+        let rCount = n - p
+        guard p >= 2, rCount >= max(64, partWidth * 2), let sBase = samples.baseAddress else { return nil }
+
+        var xd = [Double](repeating: 0, count: n)
+        for i in 0..<n { xd[i] = Double(sBase[i]) }
+        var coeffs = initialCoeffs
+        var signedRes = [Double](repeating: 0, count: rCount)
+        var absRes = [Double](repeating: 0, count: rCount)
+        var weights = [Double](repeating: 1.0, count: rCount)
+        var A = [Double](repeating: 0, count: p * p)
+        var b = [Double](repeating: 0, count: p)
+        var lastFactor: [Double]? = nil
+        var lastA: [Double] = []
+        var lastB: [Double] = []
+
+        let pw = max(32, partWidth)
+        let pc = max(1, (n + pw - 1) / pw)
+
+        for _ in 0..<iterations {
+            let absSum = xd.withUnsafeBufferPointer { xp in
+                coeffs.withUnsafeBufferPointer { cp in
+                    HardwareAccel.computeFloatPredictionResiduals(
+                        x: xp.baseAddress!, count: n, coeffs: cp.baseAddress!, order: p,
+                        residuals: &signedRes, absResiduals: &absRes, mode: accelMode
+                    )
+                }
+            }
+            if absSum <= 1e-6 { break }
+            let globalFloor = max(1.0, (absSum / Double(rCount)) * 0.04)
+            for m in 0..<pc {
+                let lo = max(0, m * pw - p)
+                let hi = min(rCount, (m + 1) * pw - p)
+                guard hi > lo else { continue }
+                var segSum = 0.0
+                for idx in lo..<hi { segSum += absRes[idx] }
+                let mu = max(globalFloor, segSum / Double(hi - lo))
+                let eps = max(0.5, 0.08 * mu)
+                let invMu = 1.0 / mu
+                for idx in lo..<hi {
+                    weights[idx] = invMu / (absRes[idx] + eps)
+                }
+            }
+            xd.withUnsafeBufferPointer { xp in
+                weights.withUnsafeBufferPointer { wp in
+                    HardwareAccel.accumulateWeightedNormalEquations(
+                        x: xp.baseAddress!, count: n, order: p, weights: wp.baseAddress!,
+                        matrixA: &A, rhsB: &b, mode: accelMode
+                    )
+                }
+            }
+            guard let sol = solveSPDWithFactor(matrix: A, rhs: b, order: p),
+                  sol.x.reduce(0.0, { max($0, abs($1)) }) <= 200.0 else { break }
+            coeffs = sol.x
+            lastFactor = sol.factor
+            lastA = A
+            lastB = b
+        }
+        guard let fac = lastFactor else { return nil }
+        return (coeffs, fac, lastA, lastB)
     }
 
     public static func irls(
@@ -723,7 +951,7 @@ public enum LPCSolver {
         shiftBias: Int = 0
     ) -> QuantizedLPC? {
         let order = coeffs.count
-        guard order >= 1 && order <= 32, precision >= 5 && precision <= 15 else { return nil }
+        guard order >= 1 && order <= 32, precision >= 2 && precision <= 15 else { return nil }
 
         let qmax = (1 << (precision - 1)) - 1
         let qmin = -(1 << (precision - 1))
@@ -970,7 +1198,8 @@ public enum LPCSolver {
         allowEscape: Bool,
         maxPasses: Int = 2,
         enablePairwise: Bool = true,
-        initialCost: Int
+        initialCost: Int,
+        correlatedGaps: [Int] = []
     ) -> (qlp: QuantizedLPC, cost: Int) {
         let order = initial.order
         let rCount = n - order
@@ -1151,9 +1380,11 @@ public enum LPCSolver {
                 return hdr + rBits
             }
 
-            func evalTripleDelta(j: Int, dir: Int32) -> Int? {
-                // Second-difference-preserving triple: c[j] += d, c[j+1] -= 2d, c[j+2] += d.
+            func evalTripleDelta(j: Int, dir: Int32, nyquistPreserve: Bool = false) -> Int? {
+                // Second-difference-preserving `[+1, -2, +1]` (preserves DC & slope) or
+                // Nyquist-preserving `[+1, +2, +1]` (preserves omega = pi brickwall null).
                 let d = Int64(dir)
+                let midMult: Int64 = nyquistPreserve ? 2 : -2
                 let lag0 = order - 1 - j
                 let lag1 = order - 2 - j
                 let lag2 = order - 3 - j
@@ -1164,7 +1395,7 @@ public enum LPCSolver {
                         let sumBase = sumPtr.baseAddress!
                         var k = 0
                         while k < rCount {
-                            let comb = Int64(sBase[k + lag0]) &- 2 &* Int64(sBase[k + lag1]) &+ Int64(sBase[k + lag2])
+                            let comb = Int64(sBase[k + lag0]) &+ midMult &* Int64(sBase[k + lag1]) &+ Int64(sBase[k + lag2])
                             let newSum = sumBase[k] &+ d &* comb
                             let r = Int64(sBase[k + order]) - (newSum >> shift)
                             if r <= int32Min || r > int32Max { valid = false; return }
@@ -1176,7 +1407,7 @@ public enum LPCSolver {
                 guard valid else { return nil }
                 let o0 = bestCoeffs[j], o1 = bestCoeffs[j + 1], o2 = bestCoeffs[j + 2]
                 bestCoeffs[j] = o0 &+ dir
-                bestCoeffs[j + 1] = o1 &- 2 &* dir
+                bestCoeffs[j + 1] = o1 &+ Int32(midMult) &* dir
                 bestCoeffs[j + 2] = o2 &+ dir
                 let hdr = order * minCoeffPrecision(bestCoeffs, shift: shift)
                 bestCoeffs[j] = o0
@@ -1228,10 +1459,18 @@ public enum LPCSolver {
                     }
                 }
 
-                // 2. Pairwise perturbations: DC-preserving opposite-sign + Nyquist-preserving same-sign.
+                // 2. Pairwise perturbations: DC-preserving opposite-sign, Nyquist-preserving same-sign,
+                //    plus top pitch-lag correlated non-adjacent pairs.
                 if pairwise && order >= 2 {
-                    let maxGap = (passes >= 3 && pass == 0) ? min(2, order - 1) : 1
-                    for gap in 1...maxGap {
+                    var gaps: [Int] = [1]
+                    if passes >= 3 && pass == 0 && order >= 3 { gaps.append(2) }
+                    if pass == 0 && !correlatedGaps.isEmpty {
+                        for g in correlatedGaps where g >= 2 && g < order && !gaps.contains(g) {
+                            gaps.append(g)
+                            if gaps.count >= 4 { break }
+                        }
+                    }
+                    for gap in gaps {
                         for j in 0..<(order - gap) {
                             let j2 = j + gap
                             var localBestCost = bestTotal
@@ -1270,37 +1509,41 @@ public enum LPCSolver {
                     }
                 }
 
-                // 3. Second-difference-preserving triples (preserves both DC gain and linear phase slope).
+                // 3. Second-difference-preserving `[+1, -2, +1]` and Nyquist-preserving `[+1, +2, +1]` triples.
                 if triples && order >= 3 && pass <= 1 {
-                    for j in 0..<(order - 2) {
-                        var localBestCost = bestTotal
-                        var localBestDir: Int32 = 0
-                        for dir: Int32 in [-1, 1] {
-                            let c0 = Int64(bestCoeffs[j]) + Int64(dir)
-                            let c1 = Int64(bestCoeffs[j + 1]) - Int64(2 * dir)
-                            let c2 = Int64(bestCoeffs[j + 2]) + Int64(dir)
-                            if c0 < Int64(qmin) || c0 > Int64(qmax)
-                                || c1 < Int64(qmin) || c1 > Int64(qmax)
-                                || c2 < Int64(qmin) || c2 > Int64(qmax) { continue }
-                            if let cost = evalTripleDelta(j: j, dir: dir), cost < localBestCost {
-                                localBestCost = cost
-                                localBestDir = dir
+                    let modes: [Bool] = (pass == 0) ? [false, true] : [false]
+                    for nyqMode in modes {
+                        let midMult: Int64 = nyqMode ? 2 : -2
+                        for j in 0..<(order - 2) {
+                            var localBestCost = bestTotal
+                            var localBestDir: Int32 = 0
+                            for dir: Int32 in [-1, 1] {
+                                let c0 = Int64(bestCoeffs[j]) + Int64(dir)
+                                let c1 = Int64(bestCoeffs[j + 1]) + midMult * Int64(dir)
+                                let c2 = Int64(bestCoeffs[j + 2]) + Int64(dir)
+                                if c0 < Int64(qmin) || c0 > Int64(qmax)
+                                    || c1 < Int64(qmin) || c1 > Int64(qmax)
+                                    || c2 < Int64(qmin) || c2 > Int64(qmax) { continue }
+                                if let cost = evalTripleDelta(j: j, dir: dir, nyquistPreserve: nyqMode), cost < localBestCost {
+                                    localBestCost = cost
+                                    localBestDir = dir
+                                }
                             }
-                        }
-                        if localBestDir != 0 {
-                            let d = Int64(localBestDir)
-                            let lag0 = order - 1 - j
-                            let lag1 = order - 2 - j
-                            let lag2 = order - 3 - j
-                            for k in 0..<rCount {
-                                let comb = Int64(sBase[k + lag0]) &- 2 &* Int64(sBase[k + lag1]) &+ Int64(sBase[k + lag2])
-                                sums[k] &+= d &* comb
+                            if localBestDir != 0 {
+                                let d = Int64(localBestDir)
+                                let lag0 = order - 1 - j
+                                let lag1 = order - 2 - j
+                                let lag2 = order - 3 - j
+                                for k in 0..<rCount {
+                                    let comb = Int64(sBase[k + lag0]) &+ midMult &* Int64(sBase[k + lag1]) &+ Int64(sBase[k + lag2])
+                                    sums[k] &+= d &* comb
+                                }
+                                bestCoeffs[j] &+= localBestDir
+                                bestCoeffs[j + 1] &+= Int32(midMult) &* localBestDir
+                                bestCoeffs[j + 2] &+= localBestDir
+                                bestTotal = localBestCost
+                                improved = true
                             }
-                            bestCoeffs[j] &+= localBestDir
-                            bestCoeffs[j + 1] &-= 2 &* localBestDir
-                            bestCoeffs[j + 2] &+= localBestDir
-                            bestTotal = localBestCost
-                            improved = true
                         }
                     }
                 }
@@ -1338,7 +1581,7 @@ public enum LPCSolver {
 
         // Precision-tightening clamp trial: if only 1..3 taps force the current precision bit width,
         // clamping them to `precision - 1` immediately saves `order` header bits.
-        if enablePairwise && bestQLP.precision >= 3 {
+        if bestQLP.precision >= 3 {
             let tighterPrec = bestQLP.precision - 1
             let tMax = Int32((1 << (tighterPrec - 1)) - 1)
             let tMin = -Int32(1 << (tighterPrec - 1))
@@ -1356,7 +1599,23 @@ public enum LPCSolver {
             }
             if changed > 0 && changed <= 3 && !clamped.allSatisfy({ $0 == 0 }) {
                 let tightSeed = QuantizedLPC(order: order, precision: tighterPrec, shift: bestQLP.shift, coeffs: clamped)
-                let (candQLP, candTotal) = runCD(seed: tightSeed, passes: 1, pairwise: true, triples: false)
+                let (candQLP, candTotal) = runCD(seed: tightSeed, passes: 1, pairwise: enablePairwise, triples: false)
+                if candTotal < bestTotal {
+                    bestQLP = candQLP
+                    bestTotal = candTotal
+                }
+            }
+        }
+
+        // Half-LSB shift-down trial: halving taps & decrementing shift saves `order` header bits
+        // whenever coarser quantization error is masked by natural innovation noise (common on 16-bit audio).
+        if bestQLP.shift >= 1 && bestQLP.precision >= 5 {
+            let downCoeffs = bestQLP.coeffs.map { ($0 >= 0) ? (($0 + 1) >> 1) : -((-$0 + 1) >> 1) }
+            if !downCoeffs.allSatisfy({ $0 == 0 }) {
+                let downSeed = compactQuantized(
+                    QuantizedLPC(order: order, precision: bestQLP.precision - 1, shift: bestQLP.shift - 1, coeffs: downCoeffs)
+                )
+                let (candQLP, candTotal) = runCD(seed: downSeed, passes: 1, pairwise: false, triples: false)
                 if candTotal < bestTotal {
                     bestQLP = candQLP
                     bestTotal = candTotal

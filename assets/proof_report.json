@@ -4,32 +4,32 @@
       "flac8Bytes" : 78466,
       "md5Hex" : "5b7f0594cd762aceada59ac0dc1c07dd",
       "name" : "harmonics_stereo",
-      "savedPct" : 43.161369255473716,
-      "swiftReencodedBytes" : 44599,
+      "savedPct" : 43.21362118624628,
+      "swiftReencodedBytes" : 44558,
       "verifiedBitExact" : true
     },
     {
       "flac8Bytes" : 85107,
       "md5Hex" : "fed1049475b3b2ac439da93e92acffa0",
       "name" : "chirp_sweep",
-      "savedPct" : 37.06040631205424,
-      "swiftReencodedBytes" : 53566,
+      "savedPct" : 37.525702938653694,
+      "swiftReencodedBytes" : 53170,
       "verifiedBitExact" : true
     },
     {
       "flac8Bytes" : 208061,
       "md5Hex" : "76f51dd4853d93dc3b799860432ab79b",
       "name" : "wasted_24bit",
-      "savedPct" : 46.42340467459063,
-      "swiftReencodedBytes" : 111472,
+      "savedPct" : 46.82088425990455,
+      "swiftReencodedBytes" : 110645,
       "verifiedBitExact" : true
     },
     {
       "flac8Bytes" : 62930,
       "md5Hex" : "c8ced5e27f18e646be8b484299abf1e0",
       "name" : "real_glass",
-      "savedPct" : 29.7282695058001,
-      "swiftReencodedBytes" : 44222,
+      "savedPct" : 29.974574924519302,
+      "swiftReencodedBytes" : 44067,
       "verifiedBitExact" : true
     },
     {
@@ -41,7 +41,7 @@
       "verifiedBitExact" : true
     }
   ],
-  "generatedAtISO8601" : "2026-12-21T15:07:34Z",
+  "generatedAtISO8601" : "2026-12-21T19:56:37Z",
   "hardware" : "CPU(12 cores) + Accelerate\/AMX + Metal(Apple M4 Pro, unified) + CoreML",
   "harmonicProof" : {
     "bitsPerSample" : 24,
@@ -50,7 +50,6 @@
     "decodedGen2SHA256" : "d1c3d54ff40bb89a8bf13f798dc9a991aba77257f6a40231558be714ceb8508b",
     "decodersVerified" : [
       "libFLAC 1.5.0",
-      "FFmpeg 9.0",
       "SwiftFLAC Decoder"
     ],
     "flac8Bytes" : 60662,
@@ -63,8 +62,8 @@
     "pcmBytes" : 288000,
     "sampleRate" : 48000,
     "streamInfoMD5" : "8a9a93498b8ecdd085b70142765afa6a",
-    "swiftFlacGen1Bytes" : 40908,
-    "swiftFlacGen2Bytes" : 40908,
+    "swiftFlacGen1Bytes" : 40742,
+    "swiftFlacGen2Bytes" : 40742,
     "totalFrames" : 48000
   }
 }

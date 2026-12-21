@@ -478,18 +478,19 @@ public enum FLACEncoder {
                         }
                     }
                 } else {
-                    let cand = try encodePlan(
-                        audio: audio,
-                        plan: varPlan,
-                        isVariable: true,
-                        fixedBlockSize: nil,
-                        config: config,
-                        md5: md5,
-                        refineBoundaries: doRefine,
-                        cache: frameCache,
-                        context: context,
-                        progressRange: sliceLo...sliceHi
-                    )
+            let cand = try encodePlan(
+                audio: audio,
+                plan: varPlan,
+                isVariable: true,
+                fixedBlockSize: nil,
+                config: config,
+                md5: md5,
+                refineBoundaries: doRefine,
+                runPhaseSlide: doRefine,
+                cache: frameCache,
+                context: context,
+                progressRange: sliceLo...sliceHi
+            )
                     if result == nil || cand.data.count < result!.data.count {
                         result = cand
                     }
@@ -1034,10 +1035,16 @@ public enum FLACEncoder {
         let minimum = config.minimumBlockSize
         let grid: Int
         if total > 2_000_000 {
-            let targetGrid = config.subset ? 1024 : 2048
+            let targetGrid: Int
+            switch config.profile {
+            case .fast: targetGrid = 2048
+            case .balanced: targetGrid = 1024
+            case .max, .ultra: targetGrid = 512
+            }
             grid = min(blockLimit / 2, max(config.gridSize, targetGrid))
         } else if total > 500_000 {
-            grid = min(blockLimit / 2, max(config.gridSize, 1024))
+            let targetGrid = (config.profile == .max || config.profile == .ultra) ? 512 : 1024
+            grid = min(blockLimit / 2, max(config.gridSize, targetGrid))
         } else {
             grid = max(256, min(config.gridSize, 1024))
         }
@@ -1048,22 +1055,22 @@ public enum FLACEncoder {
             case .fast:
                 allowedLengths = [2048, 4096, 8192]
             case .balanced:
-                allowedLengths = config.subset ? [1024, 2048, 4096, 4608] : [2048, 4096, 8192, 16384]
+                allowedLengths = config.subset ? [1024, 2048, 3072, 4096, 4608] : [1024, 2048, 3072, 4096, 6144, 8192, 16384]
             case .max, .ultra:
                 allowedLengths = config.subset
-                    ? [1024, 2048, 2304, 3072, 4096, 4608, 8192, 16384]
-                    : [2048, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 61440]
+                    ? [256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 3072, 3584, 3840, 4096, 4608, 8192, 16384]
+                    : [256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4608, 5120, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 61440]
             }
         } else {
             switch config.profile {
             case .fast:
                 allowedLengths = [1024, 2048, 4096, 8192]
             case .balanced:
-                allowedLengths = [512, 1024, 2048, 4096, 8192, 16384]
+                allowedLengths = [512, 1024, 2048, 3072, 4096, 8192, 16384]
             case .max:
-                allowedLengths = [256, 512, 768, 1024, 1536, 2048, 2304, 3072, 4096, 4608, 6144, 8192, 12288, 16384, 32768, 49152, 61440]
+                allowedLengths = [256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 3072, 3584, 3840, 4096, 4608, 5120, 6144, 8192, 12288, 16384, 32768, 49152, 61440]
             case .ultra:
-                allowedLengths = [256, 384, 512, 768, 1024, 1536, 2048, 2304, 3072, 4096, 4608, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 61440, 65280]
+                allowedLengths = [256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4608, 5120, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 61440, 65280]
             }
         }
 
@@ -1088,18 +1095,52 @@ public enum FLACEncoder {
         }
 
         if config.profile == .max || config.profile == .ultra {
-            let maxOnsets = min(64, max(16, total / 2048))
+            // Scale structural onset, spectral, and O(1) prefix-sum GLR budgets proportionally
+            // on multi-minute tracks instead of starving a 3-minute song with a 64-onset cap.
+            let maxOnsets = isLongStream
+                ? min(1536, max(64, total / 8192))
+                : min(64, max(16, total / 2048))
+            let maxSpectral = isLongStream
+                ? min(768, max(32, total / 16384))
+                : min(32, maxOnsets)
+            let maxGLR = isLongStream
+                ? min(2048, max(128, total / 4096))
+                : min(96, max(24, total / 1536))
             var detected = detectOnsets(audio: audio, maxCount: maxOnsets)
             detected.append(contentsOf: detectDiscontinuities(audio: audio, limit: maxOnsets))
+            var glrAnchors: [Int] = []
             if config.mlMode != .off {
                 detected.append(contentsOf: MLOptimizer.detectSpectralChangePoints(
-                    audio: audio, maxCount: min(32, maxOnsets), accelMode: config.acceleration
+                    audio: audio, maxCount: maxSpectral, accelMode: config.acceleration
                 ))
+                glrAnchors = MLOptimizer.detectGLRChangePoints(
+                    audio: audio, maxCount: maxGLR, minSpacing: isLongStream ? 512 : 256
+                )
+                detected.append(contentsOf: glrAnchors)
             }
-            for onset in detected {
+            for rawOnset in detected {
+                // On long streams, snap non-constant onset nodes to 32-sample multiples (~0.7 ms @ 44.1 kHz)
+                // so acoustic attacks stay tightly localized while preserving Rice partition divisibility.
+                let onset = isLongStream ? ((rawOnset + 16) & ~31) : rawOnset
                 if onset >= minimum && (total - onset) >= 16 &&
                     !(onset - 15...onset + 15).contains(where: specialNodeSet.contains) {
                     specialNodeSet.insert(onset)
+                }
+            }
+
+            // Phase-locked power-of-2 partner nodes for top GLR anchors:
+            // lets dynamic frames starting at exact non-grid transitions retain high trailingZeroBitCount!
+            if config.profile == .ultra && !glrAnchors.isEmpty {
+                let partnerLengths = isLongStream ? [1024, 2048, 4096] : [512, 1024, 2048, 4096]
+                for anchor in glrAnchors {
+                    let a = isLongStream ? ((anchor + 16) & ~31) : anchor
+                    for len in partnerLengths where len <= blockLimit {
+                        let target = a + len
+                        if target >= minimum && (total - target) >= 16 &&
+                            !(target - 15...target + 15).contains(where: specialNodeSet.contains) {
+                            specialNodeSet.insert(target)
+                        }
+                    }
                 }
             }
 
@@ -1221,20 +1262,20 @@ public enum FLACEncoder {
             }
 
             // Standard well-factored lengths starting at `start`.
-            // On multi-minute streams, align long edges hierarchically (4x overlap) so we don't
-            // score 32x-64x near-identical shifted copies of 32k-65k blocks at every 1k-2k step.
+            // On multi-minute streams, keep full dense musical lengths up to 4608 at EVERY grid/special node
+            // and only stride long blocks (>= 5120) so beats & stereo switches never get skipped.
             let isSpecialStart = specialNodeSet.contains(start)
             for len in allowedLengths where len <= remaining {
                 if isLongStream && !isSpecialStart {
                     let requiredStride: Int
-                    if len <= 4096 {
+                    if len <= 4608 {
                         requiredStride = grid
                     } else if len <= 8192 {
-                        requiredStride = max(grid, 2048)
+                        requiredStride = max(grid, 1024)
                     } else if len <= 16384 {
-                        requiredStride = max(grid, 4096)
+                        requiredStride = max(grid, 2048)
                     } else {
-                        requiredStride = max(grid, 8192)
+                        requiredStride = max(grid, 4096)
                     }
                     if start % requiredStride != 0 { continue }
                 }
@@ -1483,7 +1524,8 @@ public enum FLACEncoder {
         let minimum = config.minimumBlockSize
         let blockLimit = config.blockSizeLimit(sampleRate: audio.sampleRate)
         let total = audio.frameCount
-        guard frames.count <= 256 else { return frames }
+        guard frames.count <= 8192 else { return frames }
+        let strictLong = frames.count > 256
 
         struct SplitTrial: Sendable {
             let frameIdx: Int
@@ -1503,7 +1545,8 @@ public enum FLACEncoder {
             else { return }
 
             let poorlyAligned = len.trailingZeroBitCount < 6
-            guard poorlyAligned || len >= 8192 else { return }
+            let scanInterior = (config.profile == .ultra && len >= (strictLong ? 2048 : 1024))
+            guard poorlyAligned || scanInterior || len >= (strictLong ? 4096 : 8192) else { return }
 
             var cuts = Set<Int>()
             let aligns = (len >= 4096) ? [1024, 512, 256] : [256, 128]
@@ -1517,10 +1560,18 @@ public enum FLACEncoder {
                     cuts.insert(end - mainRight)
                 }
             }
-            if poorlyAligned {
+            if poorlyAligned || (strictLong && len >= 4096) {
                 let midAligned = (len / 2) & ~255
                 if midAligned >= minimum && (len - midAligned) >= minRight {
                     cuts.insert(start + midAligned)
+                }
+            }
+            if scanInterior {
+                let step = (len >= 12288) ? 1024 : (len >= 4096 ? 512 : 256)
+                var off = max(minimum, step)
+                while off <= len - minRight {
+                    cuts.insert(start + off)
+                    off += step
                 }
             }
             let fastWhole = encodeFrameBytesFast(
@@ -1541,9 +1592,12 @@ public enum FLACEncoder {
                 scoredCuts.append((c, fL + fR))
             }
             scoredCuts.sort { $0.fastBytes < $1.fastBytes }
-            let capBytes = fastWhole + max(64, fastWhole / 50)
+            let capBytes = strictLong
+                ? (fastWhole + max(16, fastWhole / 400))
+                : (fastWhole + max(64, fastWhole / 50))
+            let keepSplits = strictLong ? 1 : 2
             var localTrials: [SplitTrial] = []
-            for cand in scoredCuts.prefix(2) where cand.fastBytes <= capBytes {
+            for cand in scoredCuts.prefix(keepSplits) where cand.fastBytes <= capBytes {
                 localTrials.append(SplitTrial(frameIdx: i, cut: cand.cut))
             }
             if !localTrials.isEmpty { trialSlices.set(i, localTrials) }
@@ -1600,6 +1654,155 @@ public enum FLACEncoder {
         return out
     }
 
+    /// Coupled phase-slide refinement on ACTUAL encoded bytes: slides BOTH endpoints of interior
+    /// frame `i` together by `d`, preserving frame `i`'s exact power-of-2 divisibility (`tz`) so
+    /// its Rice partition comb locks onto musical beat/transient phase without losing partition depth.
+    private static func slideBoundariesOptimal(
+        audio: AudioBuffer,
+        frames: [EncodedFrameResult],
+        config: EncoderConfig,
+        cache: FrameEncodingCache,
+        context: EncodeContext
+    ) throws -> [EncodedFrameResult] {
+        let n = frames.count
+        guard config.profile == .ultra, n >= 3, n <= 8192 else { return frames }
+        let minimum = config.minimumBlockSize
+        let blockLimit = config.blockSizeLimit(sampleRate: audio.sampleRate)
+        let total = audio.frameCount
+
+        struct SlideTrial: Sendable {
+            let centerIdx: Int // slides frame[centerIdx], modifying centerIdx-1, centerIdx, centerIdx+1
+            let delta: Int
+        }
+        let trialSlices = LockedTrialSlices<SlideTrial>(count: n)
+        let offsets = (n > 256)
+            ? [-64, -32, -16, 16, 32, 64]
+            : [-96, -64, -48, -32, -16, -8, 8, 16, 32, 48, 64, 96]
+
+        DispatchQueue.concurrentPerform(iterations: n - 2) { idx in
+            if context.isCancelled() { return }
+            let i = idx + 1
+            let pStart = frames[i - 1].plan.start
+            let a = frames[i].plan.start
+            let b = a + frames[i].plan.length
+            let nextEnd = frames[i + 1].plan.start + frames[i + 1].plan.length
+            let isLastRight = (nextEnd == total)
+            let minRight = isLastRight ? 16 : minimum
+
+            let fastOrig = encodeFrameBytesFast(
+                audio: audio, start: pStart, length: a - pStart,
+                frameOrSampleNumber: UInt64(pStart), isVariable: true, config: config, cache: cache
+            ) + encodeFrameBytesFast(
+                audio: audio, start: a, length: b - a,
+                frameOrSampleNumber: UInt64(a), isVariable: true, config: config, cache: cache
+            ) + encodeFrameBytesFast(
+                audio: audio, start: b, length: nextEnd - b,
+                frameOrSampleNumber: UInt64(b), isVariable: true, config: config, cache: cache
+            )
+
+            var bestD = 0
+            var bestFast = Int.max
+            for d in offsets {
+                let na = a + d
+                let nb = b + d
+                let lPrev = na - pStart
+                let lNext = nextEnd - nb
+                guard lPrev >= minimum && lPrev <= blockLimit && lNext >= minRight && lNext <= blockLimit else { continue }
+                let f = encodeFrameBytesFast(
+                    audio: audio, start: pStart, length: lPrev,
+                    frameOrSampleNumber: UInt64(pStart), isVariable: true, config: config, cache: cache
+                ) + encodeFrameBytesFast(
+                    audio: audio, start: na, length: b - a,
+                    frameOrSampleNumber: UInt64(na), isVariable: true, config: config, cache: cache
+                ) + encodeFrameBytesFast(
+                    audio: audio, start: nb, length: lNext,
+                    frameOrSampleNumber: UInt64(nb), isVariable: true, config: config, cache: cache
+                )
+                if f < bestFast {
+                    bestFast = f
+                    bestD = d
+                }
+            }
+            let maxAllowed = (n > 256) ? (fastOrig + max(12, fastOrig / 600)) : (fastOrig + max(32, fastOrig / 100))
+            if bestD != 0 && bestFast <= maxAllowed {
+                trialSlices.set(i, [SlideTrial(centerIdx: i, delta: bestD)])
+            }
+        }
+        try context.checkCancelled()
+        let trials = trialSlices.flatten()
+        guard !trials.isEmpty else { return frames }
+
+        let slideTrials = trials
+        let prevBox = LockedFrameResults(count: slideTrials.count)
+        let midBox = LockedFrameResults(count: slideTrials.count)
+        let nextBox = LockedFrameResults(count: slideTrials.count)
+        DispatchQueue.concurrentPerform(iterations: slideTrials.count) { tIdx in
+            if context.isCancelled() { return }
+            let t = slideTrials[tIdx]
+            let i = t.centerIdx
+            let pStart = frames[i - 1].plan.start
+            let na = frames[i].plan.start + t.delta
+            let midLen = frames[i].plan.length
+            let nb = na + midLen
+            let nextEnd = frames[i + 1].plan.start + frames[i + 1].plan.length
+            prevBox.set(tIdx, value: encodeFrameCached(
+                audio: audio, start: pStart, length: na - pStart,
+                frameOrSampleNumber: UInt64(pStart), isVariable: true, config: config, cache: cache
+            ))
+            midBox.set(tIdx, value: encodeFrameCached(
+                audio: audio, start: na, length: midLen,
+                frameOrSampleNumber: UInt64(na), isVariable: true, config: config, cache: cache
+            ))
+            nextBox.set(tIdx, value: encodeFrameCached(
+                audio: audio, start: nb, length: nextEnd - nb,
+                frameOrSampleNumber: UInt64(nb), isVariable: true, config: config, cache: cache
+            ))
+        }
+        try context.checkCancelled()
+        let prevs = prevBox.snapshot()
+        let mids = midBox.snapshot()
+        let nexts = nextBox.snapshot()
+
+        // Independent-set DP over disjoint triples `(i-1, i, i+1)` (selecting i consumes i-1, i, i+1).
+        var bestMove = [Int: (p: EncodedFrameResult, m: EncodedFrameResult, r: EncodedFrameResult, saving: Int)]()
+        for tIdx in 0..<trials.count {
+            let i = trials[tIdx].centerIdx
+            let orig = frames[i - 1].bytes.count + frames[i].bytes.count + frames[i + 1].bytes.count
+            let cand = prevs[tIdx].bytes.count + mids[tIdx].bytes.count + nexts[tIdx].bytes.count
+            let saving = orig - cand
+            if saving > 0 && saving > (bestMove[i]?.saving ?? 0) {
+                bestMove[i] = (prevs[tIdx], mids[tIdx], nexts[tIdx], saving)
+            }
+        }
+        guard !bestMove.isEmpty else { return frames }
+
+        // DP over center indices 1...(n-2); selecting center i locks frames i-1..i+1 so next valid center is i+3.
+        var dp = [Int](repeating: 0, count: n + 3)
+        var take = [Bool](repeating: false, count: n)
+        for i in stride(from: n - 2, through: 1, by: -1) {
+            dp[i] = dp[i + 1]
+            if let mv = bestMove[i], mv.saving + dp[i + 3] > dp[i] {
+                dp[i] = mv.saving + dp[i + 3]
+                take[i] = true
+            }
+        }
+        guard dp[1] > 0 else { return frames }
+
+        var updated = frames
+        var i = 1
+        while i <= n - 2 {
+            if take[i], let mv = bestMove[i] {
+                updated[i - 1] = mv.p
+                updated[i] = mv.m
+                updated[i + 1] = mv.r
+                i += 3
+            } else {
+                i += 1
+            }
+        }
+        return updated
+    }
+
     /// Optimal non-overlapping DP boundary nudging on ACTUAL encoded bytes: shifts interior cuts
     /// to align block lengths to powers of two or tighten onset/wasted-bit transitions.
     private static func nudgeBoundariesOptimal(
@@ -1607,18 +1810,19 @@ public enum FLACEncoder {
         frames: [EncodedFrameResult],
         config: EncoderConfig,
         cache: FrameEncodingCache,
-        context: EncodeContext
+        context: EncodeContext,
+        maxPassesOverride: Int? = nil
     ) throws -> [EncodedFrameResult] {
         let minimum = config.minimumBlockSize
         let blockLimit = config.blockSizeLimit(sampleRate: audio.sampleRate)
         let total = audio.frameCount
         var current = frames
-        let passes = (current.count <= 96 && config.profile == .ultra) ? 2 : 1
+        let passes = maxPassesOverride ?? ((current.count <= 4096 && config.profile == .ultra) ? 2 : 1)
 
         for _ in 0..<passes {
             try context.checkCancelled()
             let n = current.count
-            guard n >= 2, n <= 2048 else { break }
+            guard n >= 2, n <= 16384 else { break }
             let dense = (n > 96)
 
             struct NudgeTrial: Sendable {
@@ -1645,10 +1849,34 @@ public enum FLACEncoder {
                 let l2 = c - b
 
                 if dense {
+                    // On larger frame counts (10s clips & full-length songs), test targeted onset/transient
+                    // shifts plus power-of-2 alignment cuts while promoting only strict fast-screen wins!
                     if min(l1, l2) <= 128 {
                         for d in [-3, -2, -1, 1, 2, 3] {
                             let nb = b + d
                             if nb >= lo && nb <= hi { cands.insert(nb) }
+                        }
+                    }
+                    let shifts: [Int] = (min(l1, l2) >= 1024)
+                        ? [-256, -128, -64, -32, -16, 16, 32, 64, 128, 256]
+                        : [-64, -32, -16, -8, 8, 16, 32, 64]
+                    for d in shifts {
+                        let nb = b + d
+                        if nb >= lo && nb <= hi { cands.insert(nb) }
+                    }
+                    if l1.trailingZeroBitCount < 6 || l2.trailingZeroBitCount < 6 {
+                        let maxShift = min(512, min(l1, l2) / 2)
+                        for align in [512, 256, 128, 64] {
+                            let leftDown = a + (l1 / align) * align
+                            let leftUp = leftDown + align
+                            for nb in [leftDown, leftUp] where nb != b && abs(nb - b) <= maxShift && nb >= lo && nb <= hi {
+                                cands.insert(nb)
+                            }
+                            let rightDown = c - (l2 / align) * align
+                            let rightUp = rightDown - align
+                            for nb in [rightDown, rightUp] where nb != b && abs(nb - b) <= maxShift && nb >= lo && nb <= hi {
+                                cands.insert(nb)
+                            }
                         }
                     }
                 } else {
@@ -1700,10 +1928,12 @@ public enum FLACEncoder {
                     scored.append((nb, fL + fR))
                 }
                 scored.sort { $0.fastBytes < $1.fastBytes }
-                let keepLimit = dense ? 1 : (n <= 32 ? 3 : 2)
-                let slack = dense ? max(2, fastOrig / 100) : max(48, fastOrig / 20)
+                let keepLimit = dense ? (n <= 512 ? 2 : 1) : (n <= 32 ? 3 : 2)
+                let maxAllowed = dense
+                    ? (fastOrig + max(16, fastOrig / 400))
+                    : (fastOrig + max(48, fastOrig / 20))
                 var localTrials: [NudgeTrial] = []
-                for item in scored.prefix(keepLimit) where item.fastBytes <= fastOrig + slack {
+                for item in scored.prefix(keepLimit) where item.fastBytes <= maxAllowed {
                     localTrials.append(NudgeTrial(boundaryIdx: i, newCut: item.nb))
                 }
                 if !localTrials.isEmpty { trialSlices.set(i, localTrials) }
@@ -1796,7 +2026,7 @@ public enum FLACEncoder {
             try context.checkCancelled()
             let input = current
             let n = input.count
-            guard n >= 2, n <= 4096 else { break }
+            guard n >= 2, n <= 8192 else { break }
             let changedFilter = changedStarts
             let eligibleFlags = LockedBoolArray(count: n - 1)
             DispatchQueue.concurrentPerform(iterations: n - 1) { i in
@@ -1944,6 +2174,7 @@ public enum FLACEncoder {
         config: EncoderConfig,
         md5: [UInt8],
         refineBoundaries: Bool,
+        runPhaseSlide: Bool = false,
         cache: FrameEncodingCache,
         context: EncodeContext,
         progressRange: ClosedRange<Double> = 0.3...0.9
@@ -1966,13 +2197,26 @@ public enum FLACEncoder {
             encodedFrames = try alignSplitsOptimal(
                 audio: audio, frames: encodedFrames, config: config, cache: cache, context: context
             )
+            if runPhaseSlide {
+                encodedFrames = try slideBoundariesOptimal(
+                    audio: audio, frames: encodedFrames, config: config, cache: cache, context: context
+                )
+            }
             encodedFrames = try nudgeBoundariesOptimal(
                 audio: audio, frames: encodedFrames, config: config, cache: cache, context: context
             )
-            if encodedFrames.count >= 2 && encodedFrames.count <= 4096 {
+            if encodedFrames.count >= 2 && encodedFrames.count <= 8192 {
+                let beforeMergeCount = encodedFrames.count
                 encodedFrames = try mergeAdjacentOptimal(
                     audio: audio, frames: encodedFrames, config: config, cache: cache, context: context
                 )
+                // Re-nudge boundaries affected by merges so merged frames lock to exact transitions.
+                if encodedFrames.count != beforeMergeCount && config.profile == .ultra {
+                    encodedFrames = try nudgeBoundariesOptimal(
+                        audio: audio, frames: encodedFrames, config: config, cache: cache,
+                        context: context, maxPassesOverride: 1
+                    )
+                }
             }
             context.report(fraction: progressRange.upperBound, stage: "Refining")
         }
@@ -2277,7 +2521,7 @@ public enum FLACEncoder {
                 let fRS = fS + fR
                 let fMS = fM + fS
                 let fBest = min(min(fInd, fLS), min(fRS, fMS))
-                let margin = max(256, (fBest * 3) / 100)
+                let margin = max(320, (fBest * 4) / 100)
 
                 let needInd = (fInd <= fBest + margin)
                 let needLS = (fLS <= fBest + margin)

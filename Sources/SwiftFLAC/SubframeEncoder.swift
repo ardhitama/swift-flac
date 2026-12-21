@@ -182,6 +182,17 @@ public enum SubframeEncoder {
         return min(tz, bps - 1)
     }
 
+    /// Closed-form rate-distortion optimal QLP bit precision for block size `n` and
+    /// linear prediction gain `G = Var(x) / Var(e)`:
+    /// minimizing `order * p + (n * order * G / (24 ln 2)) * 2^(-2p)` yields
+    /// `p* ≈ 0.5 * log2(n * G / 12)`.
+    @inline(__always)
+    private static func rateDistortionPrecision(blocksize n: Int, predictionGain gain: Double) -> Int {
+        guard n > 0, gain.isFinite, gain > 0 else { return 8 }
+        let p = 0.5 * log2(max(1.0, (Double(n) * gain) / 12.0))
+        return max(5, min(15, Int(p.rounded())))
+    }
+
     /// Fast exact bit-cost estimator used for fixed-block screening and variable-blocksize DP.
     /// Produces the same bit costs as `encodeFast` without allocating `EncodedSubframe` payloads,
     /// `[RicePartition]` arrays, or redundant multi-pass residual buffers.
@@ -298,26 +309,33 @@ public enum SubframeEncoder {
         let defaultPrecision = defaultQLPPrecision(blocksize: n, bps: subBPS, mode: .screening)
         var windowed = [Double](repeating: 0, count: n)
         var autoc = [Double](repeating: 0, count: maxLPC + 1)
-        var rawCandidates: [[Double]] = []
+        var rawCandidates: [(coeffs: [Double], precision: Int)] = []
         rawCandidates.reserveCapacity(12)
 
         func appendTop(_ coeffsList: [[Double]], _ errors: [Double], scale: Double, limit: Int) {
             guard !coeffsList.isEmpty else { return }
-            var scored: [(idx: Int, score: Double)] = []
+            var scored: [(idx: Int, score: Double, prec: Int)] = []
             scored.reserveCapacity(coeffsList.count)
             for idx in 0..<coeffsList.count {
+                let err = max(1e-9, errors[idx] * scale)
+                let gain = rawMeanEnergy / (err / Double(max(1, n)))
+                let prec = config.longStreamMode
+                    ? rateDistortionPrecision(blocksize: n, predictionGain: gain)
+                    : min(defaultPrecision, max(6, rateDistortionPrecision(blocksize: n, predictionGain: gain) + 1))
                 let score = LPCSolver.estimateSubframeBitsFromError(
-                    error: errors[idx] * scale,
+                    error: err,
                     blocksize: n,
                     order: idx + 1,
                     subframeBPS: subBPS,
-                    precision: defaultPrecision
+                    precision: prec
                 )
-                scored.append((idx, score))
+                scored.append((idx, score, prec))
             }
             scored.sort { $0.score < $1.score }
             let take = min(limit, scored.count)
-            for i in 0..<take { rawCandidates.append(coeffsList[scored[i].idx]) }
+            for i in 0..<take {
+                rawCandidates.append((coeffsList[scored[i].idx], scored[i].prec))
+            }
         }
 
         doubleSamples.withUnsafeBufferPointer { sPtr in
@@ -369,8 +387,10 @@ public enum SubframeEncoder {
         var seen = Set<QuantizedLPC>()
         seen.reserveCapacity(rawCandidates.count)
 
-        for floatCoeffs in rawCandidates {
-            guard let rawQLP = LPCSolver.quantize(coeffs: floatCoeffs, precision: defaultPrecision) else { continue }
+        for cand in rawCandidates {
+            let floatCoeffs = cand.coeffs
+            let precToTry = cand.precision
+            guard let rawQLP = LPCSolver.quantize(coeffs: floatCoeffs, precision: precToTry) else { continue }
             let qlp = LPCSolver.compactQuantized(rawQLP)
             if qlp.coeffs.allSatisfy({ $0 == 0 }) || !seen.insert(qlp).inserted { continue }
             let ok = fitsInt32
@@ -788,23 +808,23 @@ public enum SubframeEncoder {
             }
         case .ultra:
             if config.longStreamMode {
-                windows = ApodizationWindow.balancedSet()
-                perWindowOrders = 2
-                topKToEvaluate = 8
-                precisionRange = (n <= 1024) ? Array(7...15) : Array(max(8, defaultPrecision - 1)...15)
-                tryBothRounding = false
-                tryShiftBias = false
+                windows = ApodizationWindow.longUltraSet(blocksize: n)
+                perWindowOrders = 3
+                topKToEvaluate = 14
+                precisionRange = Array(3...15) // trimmed dynamically around SNR-optimal p* below
+                tryBothRounding = true
+                tryShiftBias = true
                 tryBurg = true
                 tryCovariance = true
-                irlsIterations = 4
-                irlsTopK = 1
-                coordDescentPasses = 1
-                coordDescentTopK = 1
+                irlsIterations = 6
+                irlsTopK = 3
+                coordDescentPasses = 2
+                coordDescentTopK = 2
             } else {
                 windows = ApodizationWindow.maxSet(blocksize: n)
                 perWindowOrders = 4
                 topKToEvaluate = 18
-                precisionRange = (n <= 1024) ? Array(5...15) : Array(max(6, defaultPrecision - 4)...15)
+                precisionRange = (n <= 1024) ? Array(3...15) : Array(max(4, defaultPrecision - 4)...15)
                 tryBothRounding = true
                 tryShiftBias = true
                 tryBurg = true
@@ -820,44 +840,59 @@ public enum SubframeEncoder {
         // (avoiding cross-window energy bias), plus top orders from Burg and fast O(n*p) Covariance.
         var windowed = [Double](repeating: 0, count: n)
         var autoc = [Double](repeating: 0, count: maxLPC + 1)
-        var rawCandidates: [[Double]] = []
+        var rawCandidates: [(coeffs: [Double], optPrec: Int)] = []
         rawCandidates.reserveCapacity(windows.count * perWindowOrders + 20)
+        var bestEstimatedPrec = defaultPrecision
+        var bestEstimatedScore = Double.infinity
 
         func appendTopOrders(coeffsList: [[Double]], errors: [Double], scale: Double, count limit: Int) {
             guard !coeffsList.isEmpty else { return }
-            var scored: [(idx: Int, score: Double)] = []
+            var scored: [(idx: Int, score: Double, prec: Int)] = []
             scored.reserveCapacity(coeffsList.count)
             for idx in 0..<coeffsList.count {
                 let order = idx + 1
-                let err = errors[idx] * scale
+                let err = max(1e-9, errors[idx] * scale)
+                let gain = rawMeanEnergy / (err / Double(max(1, n)))
+                let rdPrec = rateDistortionPrecision(blocksize: n, predictionGain: gain)
+                // Use rate-distortion optimal precision so high-order models on 16-bit audio
+                // aren't artificially handicapped by 14-bit header assumptions.
+                let effPrec = (mode == .screening) ? defaultPrecision : rdPrec
                 let score = LPCSolver.estimateSubframeBitsFromError(
                     error: err,
                     blocksize: n,
                     order: order,
                     subframeBPS: subBPS,
-                    precision: defaultPrecision
+                    precision: effPrec
                 )
-                scored.append((idx, score))
+                scored.append((idx, score, rdPrec))
             }
             scored.sort { $0.score < $1.score }
+            if let top = scored.first, top.score < bestEstimatedScore {
+                bestEstimatedScore = top.score
+                bestEstimatedPrec = top.prec
+            }
             let take = min(limit, scored.count)
             var included = Set<Int>()
             for i in 0..<take {
                 let idx = scored[i].idx
                 included.insert(idx)
-                rawCandidates.append(coeffsList[idx])
+                rawCandidates.append((coeffsList[idx], scored[i].prec))
             }
             // Include the highest order in max/ultra and any ML-advised preferred orders.
             if (mode == .max || mode == .ultra) && coeffsList.count >= 16 {
                 let hi = coeffsList.count - 1
                 if included.insert(hi).inserted {
-                    rawCandidates.append(coeffsList[hi])
+                    let err = max(1e-9, errors[hi] * scale)
+                    let gain = rawMeanEnergy / (err / Double(max(1, n)))
+                    rawCandidates.append((coeffsList[hi], rateDistortionPrecision(blocksize: n, predictionGain: gain)))
                 }
             }
             for pref in advice.preferredOrders {
                 let idx = pref - 1
                 if idx >= 0 && idx < coeffsList.count && included.insert(idx).inserted {
-                    rawCandidates.append(coeffsList[idx])
+                    let err = max(1e-9, errors[idx] * scale)
+                    let gain = rawMeanEnergy / (err / Double(max(1, n)))
+                    rawCandidates.append((coeffsList[idx], rateDistortionPrecision(blocksize: n, predictionGain: gain)))
                 }
             }
         }
@@ -947,9 +982,11 @@ public enum SubframeEncoder {
         var seenQLPSigs = Set<QuantizedLPC>()
         seenQLPSigs.reserveCapacity(rawCandidates.count)
 
-        for floatCoeffs in rawCandidates {
+        for cand in rawCandidates {
+            let floatCoeffs = cand.coeffs
             let order = floatCoeffs.count
-            guard let rawQLP = LPCSolver.quantize(coeffs: floatCoeffs, precision: defaultPrecision) else { continue }
+            let screenPrec = (mode == .screening) ? defaultPrecision : cand.optPrec
+            guard let rawQLP = LPCSolver.quantize(coeffs: floatCoeffs, precision: screenPrec) else { continue }
             let qlp = LPCSolver.compactQuantized(rawQLP)
             if qlp.coeffs.allSatisfy({ $0 == 0 }) { continue }
             guard seenQLPSigs.insert(qlp).inserted else { continue }
@@ -1007,8 +1044,14 @@ public enum SubframeEncoder {
             let partitionOrder: Int
             let totalBits: Int
         }
+        struct FisherSystem {
+            let factor: [Double]
+            let matrixA: [Double]
+            let rhsB: [Double]
+            var models: [[Double]]
+        }
         var bestByOrderFinal = [Int: ScoredQLP]()
-        var fisherFactorByOrder = [Int: [Double]]()
+        var fisherSystemByOrder = [Int: FisherSystem]()
 
         func rankedModels() -> [ScoredQLP] {
             bestByOrderFinal.values.sorted { ($0.totalBits, $0.qlp.order) < ($1.totalBits, $1.qlp.order) }
@@ -1158,17 +1201,43 @@ public enum SubframeEncoder {
             return batch
         }
 
+        // Center precision search dynamically around the signal's rate-distortion optimal precision p*.
+        // On 16-bit music p* is typically 5..9 (saving 150+ header bits/subframe); on quiet/short
+        // frames precision 3..4 can win; on 24-bit clean signals p* is 13..15.
+        let effectivePrecisionRange: [Int]
+        switch mode {
+        case .screening:
+            effectivePrecisionRange = [defaultPrecision]
+        case .balanced:
+            let lo = max(4, min(bestEstimatedPrec - 1, defaultPrecision - 2))
+            let hi = min(15, max(bestEstimatedPrec + 3, defaultPrecision))
+            effectivePrecisionRange = Array(lo...hi)
+        case .max:
+            let lo = max(3, min(bestEstimatedPrec - 2, defaultPrecision - 3))
+            let hi = config.longStreamMode ? min(15, bestEstimatedPrec + 3) : 15
+            effectivePrecisionRange = Array(lo...max(lo, hi))
+        case .ultra:
+            if config.longStreamMode {
+                let lo = max(3, bestEstimatedPrec - 2)
+                let hi = min(15, bestEstimatedPrec + 3)
+                effectivePrecisionRange = Array(lo...max(lo, hi))
+            } else {
+                let lo = max(3, min(bestEstimatedPrec - 2, precisionRange.first ?? 5))
+                effectivePrecisionRange = Array(lo...15)
+            }
+        }
+
         // Batch-evaluate all selected finalist models across precisions/roundings/shift-biases!
         let initialBatch = expandQuantizedCandidates(
             models: selectedCoeffs,
-            precisions: precisionRange,
+            precisions: effectivePrecisionRange,
             bothRounding: tryBothRounding,
             shiftBias: tryShiftBias
         )
         evaluateQLPCandidateBatch(initialBatch)
 
-        // 6. Exact FLAC partition-aware AMX-accelerated IRLS + Cholesky-whitened differentiable
-        //    Rice-entropy optimization (MLOptimizer) on top distinct orders!
+        // 6. Exact FLAC partition-aware AMX-accelerated Rice-EM IRLS, Geometric-Mean fine-partition
+        //    IRLS, Cholesky-whitened Quasi-Newton L-BFGS, and Adam Rice-entropy optimization!
         if irlsIterations > 0 && fitsInt32 {
             let topSeeds = rankedModels().prefix(irlsTopK)
             var refinedBatch: [(qlp: QuantizedLPC, floatCoeffs: [Double])] = []
@@ -1184,38 +1253,96 @@ public enum SubframeEncoder {
                         initialCoeffs: seed.floatCoeffs,
                         iterations: irlsIterations,
                         partitionOrder: seed.partitionOrder,
+                        maxPartitionOrder: maxPOrder,
+                        allowEscape: allowEscape,
                         accelMode: fittingMode
                     )
+                    var allRefined = irlsOut.models
+                    var fisherModels: [[Double]] = []
+                    if let lastIRLS = irlsOut.models.last { fisherModels.append(lastIRLS) }
                     if let wf = irlsOut.weightedFactor {
-                        fisherFactorByOrder[order] = wf
+                        fisherSystemByOrder[order] = FisherSystem(
+                            factor: wf, matrixA: irlsOut.matrixA, rhsB: irlsOut.rhsB, models: fisherModels
+                        )
                     }
 
-                    var allRefined = irlsOut.models
-                    let runGradForSeed = runMLGrad && (!config.longStreamMode || seedIdx == 0)
-                    let gradSteps = config.longStreamMode ? min(14, advice.gradientSteps) : advice.gradientSteps
-                    if runGradForSeed && !covarianceFactor.isEmpty && n >= 64 && order >= 2 && order <= covarianceModels.count {
-                        let gradSeed = irlsOut.models.last ?? seed.floatCoeffs
-                        let gradOut = MLOptimizer.optimizeLPCForRiceEntropy(
+                    // Geometric-Mean 128-sample partition IRLS on top seed (directly targets deep Rice partitioning!).
+                    if (mode == .max || mode == .ultra) && seedIdx == 0 && n >= 256 && order >= 4 {
+                        if let geo = LPCSolver.geometricMeanIRLS(
                             samples: sPtr,
                             count: n,
-                            initialCoeffs: gradSeed,
-                            choleskyFactor: covarianceFactor,
-                            maxPartitionOrder: maxPOrder,
-                            allowEscape: allowEscape,
-                            steps: gradSteps,
-                            accelMode: fittingMode,
-                            trackRiceCost: config.refineFinalModels
-                        )
-                        allRefined.append(contentsOf: gradOut.models)
-                        if let ff = gradOut.fisherFactor {
-                            fisherFactorByOrder[order] = ff
+                            initialCoeffs: seed.floatCoeffs,
+                            partWidth: 128,
+                            iterations: config.longStreamMode ? 5 : 6,
+                            accelMode: fittingMode
+                        ) {
+                            allRefined.append(geo.coeffs)
+                            if var sys = fisherSystemByOrder[order] {
+                                sys.models.append(geo.coeffs)
+                                fisherSystemByOrder[order] = sys
+                            } else {
+                                fisherSystemByOrder[order] = FisherSystem(
+                                    factor: geo.factor, matrixA: geo.matrixA, rhsB: geo.rhsB, models: [geo.coeffs]
+                                )
+                            }
                         }
                     }
 
-                    let basePrec = max(5, seed.qlp.precision)
+                    let runGradForSeed = runMLGrad && (!config.longStreamMode || seedIdx == 0)
+                    let gradSteps = config.longStreamMode ? min(16, advice.gradientSteps) : advice.gradientSteps
+                    if runGradForSeed && !covarianceFactor.isEmpty && n >= 64 && order >= 2 && order <= covarianceModels.count {
+                        let gradSeed = irlsOut.models.last ?? seed.floatCoeffs
+                        // Cholesky-whitened Quasi-Newton L-BFGS on smooth geometric-mean partitioned Rice NLL.
+                        if mode == .ultra || !config.longStreamMode {
+                            let lbfgsOut = MLOptimizer.optimizeLPCWhitenedLBFGS(
+                                samples: sPtr,
+                                count: n,
+                                initialCoeffs: gradSeed,
+                                choleskyFactor: covarianceFactor,
+                                partWidth: 128,
+                                steps: config.longStreamMode ? 14 : 18,
+                                accelMode: fittingMode
+                            )
+                            allRefined.append(contentsOf: lbfgsOut.models)
+                            if let ff = lbfgsOut.fisherFactor, let lm = lbfgsOut.models.first {
+                                var existingModels = fisherSystemByOrder[order]?.models ?? []
+                                existingModels.append(lm)
+                                fisherSystemByOrder[order] = FisherSystem(
+                                    factor: ff, matrixA: lbfgsOut.matrixA, rhsB: lbfgsOut.rhsB, models: existingModels
+                                )
+                            }
+                        }
+
+                        // Cholesky-whitened Adam with live exact Rice/escape outer EM updates.
+                        if !config.longStreamMode || mode == .ultra {
+                            let gradOut = MLOptimizer.optimizeLPCForRiceEntropy(
+                                samples: sPtr,
+                                count: n,
+                                initialCoeffs: gradSeed,
+                                choleskyFactor: covarianceFactor,
+                                maxPartitionOrder: maxPOrder,
+                                allowEscape: allowEscape,
+                                steps: gradSteps,
+                                accelMode: fittingMode,
+                                trackRiceCost: config.refineFinalModels
+                            )
+                            allRefined.append(contentsOf: gradOut.models)
+                            if let ff = gradOut.fisherFactor {
+                                var existingModels = fisherSystemByOrder[order]?.models ?? []
+                                if let gm = gradOut.models.last, !existingModels.contains(gm) {
+                                    existingModels.append(gm)
+                                }
+                                fisherSystemByOrder[order] = FisherSystem(
+                                    factor: ff, matrixA: gradOut.matrixA, rhsB: gradOut.rhsB, models: existingModels
+                                )
+                            }
+                        }
+                    }
+
+                    let basePrec = max(3, seed.qlp.precision)
                     let precList: [Int] = (mode == .ultra && !config.longStreamMode)
-                        ? Array(max(5, basePrec - 2)...min(15, basePrec + 2))
-                        : Array(max(5, basePrec - 1)...min(15, basePrec + 1))
+                        ? Array(max(3, basePrec - 2)...min(15, basePrec + 2))
+                        : Array(max(3, basePrec - 1)...min(15, basePrec + 1))
                     refinedBatch.append(contentsOf: expandQuantizedCandidates(
                         models: allRefined,
                         precisions: precList,
@@ -1228,7 +1355,9 @@ public enum SubframeEncoder {
             // slight ridge damping reduces extreme tap magnitudes on ill-conditioned tonal blocks,
             // boosting QLP shift by +1..+2 bits for finer quantization precision.
             if (mode == .max || mode == .ultra) && !covarianceMatrixA.isEmpty {
-                let ridgeLevels: [Double] = (mode == .ultra && !config.longStreamMode) ? [1e-9, 1e-7, 1e-5, 1e-4] : [1e-7, 1e-5]
+                let ridgeLevels: [Double] = (mode == .ultra && !config.longStreamMode)
+                    ? [1e-9, 1e-7, 1e-5, 1e-4, 1e-3]
+                    : [1e-7, 1e-5, 1e-4]
                 let ridgeSeeds = rankedModels().prefix((mode == .ultra && !config.longStreamMode) ? 3 : 1)
                 for seed in ridgeSeeds where seed.qlp.order >= 12 {
                     let ord = seed.qlp.order
@@ -1238,10 +1367,10 @@ public enum SubframeEncoder {
                         order: ord,
                         relativeRidges: ridgeLevels
                     )
-                    let basePrec = max(5, seed.qlp.precision)
+                    let basePrec = max(4, seed.qlp.precision)
                     let precList = config.longStreamMode
-                        ? Array(max(6, basePrec - 1)...min(15, basePrec + 1))
-                        : Array(max(5, basePrec - 2)...15)
+                        ? Array(max(4, basePrec - 1)...min(15, basePrec + 1))
+                        : Array(max(4, basePrec - 2)...15)
                     refinedBatch.append(contentsOf: expandQuantizedCandidates(
                         models: ridgeModels,
                         precisions: precList,
@@ -1254,11 +1383,12 @@ public enum SubframeEncoder {
         }
 
         // 6b. Multi-beam lattice quantization in BOTH L2 covariance metric AND Rice-Fisher metric,
-        //     plus expanded zero-shift / low-shift exact integer search!
+        //     plus exact Box-Constrained QP + Box-Constrained Lattice search inside `[-2^(P-1), 2^(P-1)-1]`
+        //     to unlock higher shifts (+1..+2 bits tap resolution) at the exact same or tighter precision!
         if (mode == .max || mode == .ultra) && !covarianceFactor.isEmpty && n >= 64 && fitsInt32 {
-            let width = config.refineFinalModels ? 48 : (config.longStreamMode ? 8 : (mode == .ultra ? 24 : 10))
-            let beamTopK = config.refineFinalModels ? 12 : (config.longStreamMode ? 2 : (mode == .ultra ? 6 : 3))
-            let seeds = rankedModels().prefix(config.longStreamMode ? 1 : (mode == .ultra ? 4 : 3))
+            let width = config.refineFinalModels ? 48 : (config.longStreamMode ? (mode == .ultra ? 18 : 12) : (mode == .ultra ? 24 : 10))
+            let beamTopK = config.refineFinalModels ? 12 : (config.longStreamMode ? (mode == .ultra ? 4 : 3) : (mode == .ultra ? 6 : 3))
+            let seeds = rankedModels().prefix(config.longStreamMode ? (mode == .ultra ? 2 : 1) : (mode == .ultra ? 4 : 3))
             var latticeBatch: [(qlp: QuantizedLPC, floatCoeffs: [Double])] = []
 
             for (seedIdx, seed) in seeds.enumerated() {
@@ -1270,13 +1400,18 @@ public enum SubframeEncoder {
 
                 for model in modelsForOrder {
                     guard let full = LPCSolver.quantize(coeffs: model, precision: 15) else { continue }
-                    var shifts = Array(max(0, full.shift - (config.longStreamMode ? 2 : 3))...full.shift)
+                    let optShift = max(0, min(full.shift, seed.qlp.shift))
+                    var shiftSet = Set<Int>()
+                    for sh in max(0, optShift - 2)...min(full.shift, optShift + 2) { shiftSet.insert(sh) }
+                    if !config.longStreamMode {
+                        for sh in max(0, full.shift - 3)...full.shift { shiftSet.insert(sh) }
+                    }
                     if full.shift > 3 && (seed.totalBits < 7 * n || (!config.longStreamMode && advice.prioritizeZeroShift)) {
-                        for lowSh in (mode == .ultra && !config.longStreamMode ? [0, 1, 2, 3] : [0, 1, 2]) where !shifts.contains(lowSh) && lowSh < full.shift {
-                            shifts.append(lowSh)
+                        for lowSh in (mode == .ultra && !config.longStreamMode ? [0, 1, 2, 3] : [0, 1, 2]) where lowSh < full.shift {
+                            shiftSet.insert(lowSh)
                         }
                     }
-                    if config.refineFinalModels { shifts = Array(0...full.shift) }
+                    let shifts = config.refineFinalModels ? Array(0...full.shift) : shiftSet.sorted()
                     for shift in shifts {
                         let qList = LPCSolver.roundWithCovarianceTopK(
                             coeffs: model,
@@ -1291,27 +1426,77 @@ public enum SubframeEncoder {
                     }
                 }
 
-                // Also quantize the best IRLS/ML-optimized model in its Rice-Fisher metric L_W!
-                if (!config.longStreamMode || seedIdx == 0), let fisherL = fisherFactorByOrder[order] {
-                    let model = seed.floatCoeffs
-                    if let full = LPCSolver.quantize(coeffs: model, precision: 15) {
-                        var fShifts = Array(max(0, full.shift - (config.longStreamMode ? 1 : 2))...full.shift)
+                // Quantize BOTH the winning seed AND the converged Rice-EM / GeoMean / L-BFGS continuous
+                // models in the converged Rice-Fisher metric L_W (fixing the blind spot where a better
+                // continuous Rice-EM model lost under naive scalar rounding and never reached lattice search!).
+                if let fisherSys = fisherSystemByOrder[order] {
+                    let fisherL = fisherSys.factor
+                    var fModels: [[Double]] = [seed.floatCoeffs]
+                    let extraLimit = config.longStreamMode ? 1 : 2
+                    for fm in fisherSys.models.reversed() {
+                        if !fModels.contains(fm) {
+                            fModels.append(fm)
+                            if fModels.count >= 1 + extraLimit { break }
+                        }
+                    }
+                    for (fmIdx, model) in fModels.enumerated() {
+                        guard let full = LPCSolver.quantize(coeffs: model, precision: 15) else { continue }
+                        let optShift = max(0, min(full.shift, seed.qlp.shift))
+                        var fShiftSet = Set<Int>()
+                        for sh in max(0, optShift - 1)...min(full.shift, optShift + 2) { fShiftSet.insert(sh) }
+                        if !config.longStreamMode && fmIdx == 0 {
+                            for sh in max(0, full.shift - 2)...full.shift { fShiftSet.insert(sh) }
+                        }
                         if full.shift > 3 && (seed.totalBits < 7 * n || (!config.longStreamMode && advice.prioritizeZeroShift)) {
-                            for lowSh in (mode == .ultra && !config.longStreamMode ? [0, 1, 2, 3] : [0, 1, 2]) where !fShifts.contains(lowSh) && lowSh < full.shift {
-                                fShifts.append(lowSh)
+                            for lowSh in (mode == .ultra && !config.longStreamMode ? [0, 1, 2, 3] : [0, 1, 2]) where lowSh < full.shift {
+                                fShiftSet.insert(lowSh)
                             }
                         }
-                        if config.refineFinalModels { fShifts = Array(0...full.shift) }
+                        let fShifts = (config.refineFinalModels && fmIdx == 0) ? Array(0...full.shift) : fShiftSet.sorted()
+                        let bw = (fmIdx == 0) ? width : max(10, width / 2)
+                        let tk = (fmIdx == 0) ? beamTopK : max(2, beamTopK / 2)
                         for shift in fShifts {
                             let qList = LPCSolver.roundWithCovarianceTopK(
                                 coeffs: model,
                                 shift: shift,
                                 factor: fisherL,
-                                beamWidth: width,
-                                topK: beamTopK
+                                beamWidth: bw,
+                                topK: tk
                             )
                             for qlp in qList where evaluated.insert(qlp).inserted {
                                 latticeBatch.append((qlp, model))
+                            }
+                        }
+                    }
+
+                    // Box-Constrained QP + Box-Constrained Fisher Lattice search:
+                    // Solves exact convex box-QP inside `[-2^(P-1)/2^s, (2^(P-1)-1)/2^s]` for tighter precision
+                    // or +1..+2 higher shift (doubling tap resolution at zero extra header cost!).
+                    if mode == .ultra && seedIdx == 0 && !fisherSys.matrixA.isEmpty && order >= 4 {
+                        let basePrec = max(3, min(15, seed.qlp.precision))
+                        let baseShift = max(0, min(15, seed.qlp.shift))
+                        let baseModel = fisherSys.models.last ?? seed.floatCoeffs
+                        let boxPrecs = Array(max(3, basePrec - 1)...min(15, basePrec + 1))
+                        let boxShifts = Array(baseShift...min(15, baseShift + 2))
+                        let boxBeam = config.longStreamMode ? 12 : 18
+                        for bp in boxPrecs {
+                            for bsh in boxShifts {
+                                let scale = Double(1 << bsh)
+                                let lo = -Double(1 << (bp - 1)) / scale
+                                let hi = Double((1 << (bp - 1)) - 1) / scale
+                                // Only run Box-QP when at least one unconstrained tap exceeds the target box.
+                                guard baseModel.contains(where: { $0 < lo || $0 > hi }) else { continue }
+                                let boxA = LPCSolver.solveBoxQP(
+                                    matrixA: fisherSys.matrixA, stride: order, rhsB: fisherSys.rhsB,
+                                    order: order, initial: baseModel, lo: lo, hi: hi, sweeps: 32
+                                )
+                                let qList = LPCSolver.roundWithCovarianceTopK(
+                                    coeffs: boxA, shift: bsh, factor: fisherL,
+                                    beamWidth: boxBeam, topK: 3, maxPrecision: bp
+                                )
+                                for qlp in qList where evaluated.insert(qlp).inserted {
+                                    latticeBatch.append((qlp, boxA))
+                                }
                             }
                         }
                     }
@@ -1380,6 +1565,20 @@ public enum SubframeEncoder {
                 }
             }
 
+            // Extract top-2 correlated non-adjacent lag gaps from the signal covariance matrix
+            // so pairwise CD can jump along pitch-lag diagonal valleys.
+            var pitchGaps: [Int] = []
+            if !covarianceMatrixA.isEmpty && covarianceRHSB.count >= 4 {
+                let strideA = covarianceRHSB.count
+                let a00 = max(1e-9, covarianceMatrixA[0])
+                var lagScores: [(gap: Int, corr: Double)] = []
+                for g in 2..<min(strideA, 16) {
+                    lagScores.append((g, abs(covarianceMatrixA[g * strideA]) / a00))
+                }
+                lagScores.sort { $0.corr > $1.corr }
+                pitchGaps = Array(lagScores.prefix(2).map(\.gap))
+            }
+
             for (seedIdx, seed) in cdSeeds.enumerated() {
                 let refinedQLP: QuantizedLPC
                 if fitsInt32 {
@@ -1397,8 +1596,9 @@ public enum SubframeEncoder {
                             allowEscape: allowEscape
                         )
                     }
-                    // Give full pass depth (including triples) to the #1 seed, lighter passes to runners-up.
+                    // Give full pass depth (including triples & pitch-lag pairs) to the #1 seed, lighter passes to runners-up.
                     let passesForSeed = (seedIdx == 0) ? coordDescentPasses : min(2, coordDescentPasses)
+                    let gapsForSeed = (seedIdx == 0 && (mode == .max || mode == .ultra)) ? pitchGaps : []
                     let (ref, _) = i32.withUnsafeBufferPointer { sPtr in
                         LPCSolver.refineQuantized(
                             samples: sPtr,
@@ -1407,8 +1607,9 @@ public enum SubframeEncoder {
                             maxPartitionOrder: maxPOrder,
                             allowEscape: allowEscape,
                             maxPasses: passesForSeed,
-                            enablePairwise: !config.longStreamMode && (mode == .max || mode == .ultra),
-                            initialCost: initialResCost
+                            enablePairwise: (mode == .max || mode == .ultra) && (!config.longStreamMode || seedIdx == 0),
+                            initialCost: initialResCost,
+                            correlatedGaps: gapsForSeed
                         )
                     }
                     refinedQLP = ref
@@ -1425,14 +1626,27 @@ public enum SubframeEncoder {
                     }
                 }
 
-                // Evaluate refined QLP (and also try trimming trailing zero taps if any emerged!).
+                // Evaluate refined QLP, trimming trailing zero taps AND testing short backward order
+                // truncation (order-1 .. order-3) when trailing taps are weak (saves subBPS+precision bits/tap).
                 var qlpVariants = [refinedQLP]
+                var seenVar = Set<QuantizedLPC>([refinedQLP])
                 var trimmed = refinedQLP.coeffs
                 while trimmed.count > 1 && trimmed.last == 0 {
                     trimmed.removeLast()
-                    qlpVariants.append(LPCSolver.compactQuantized(
+                    let v = LPCSolver.compactQuantized(
                         QuantizedLPC(order: trimmed.count, precision: refinedQLP.precision, shift: refinedQLP.shift, coeffs: trimmed)
-                    ))
+                    )
+                    if seenVar.insert(v).inserted { qlpVariants.append(v) }
+                }
+                if (mode == .max || mode == .ultra) && seedIdx == 0 && refinedQLP.order >= 8 {
+                    for drop in 1...min(3, refinedQLP.order - 1) {
+                        let sub = Array(refinedQLP.coeffs.prefix(refinedQLP.order - drop))
+                        if sub.allSatisfy({ $0 == 0 }) { continue }
+                        let v = LPCSolver.compactQuantized(
+                            QuantizedLPC(order: sub.count, precision: refinedQLP.precision, shift: refinedQLP.shift, coeffs: sub)
+                        )
+                        if seenVar.insert(v).inserted { qlpVariants.append(v) }
+                    }
                 }
 
                 for candQLP in qlpVariants {

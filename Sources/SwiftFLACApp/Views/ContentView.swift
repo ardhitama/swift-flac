@@ -1,0 +1,186 @@
+import AppKit
+import SwiftFLAC
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ContentView: View {
+    @Bindable var store: EncoderStore
+    @State private var showInspector = true
+    @State private var isDropTargeted = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if store.items.isEmpty {
+                emptyState
+            } else {
+                HSplitView {
+                    QueueListView(store: store)
+                        .frame(minWidth: 280, idealWidth: 320, maxWidth: 400)
+
+                    if let selected = store.selectedItem {
+                        ProofDetailView(store: store, item: selected)
+                            .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ContentUnavailableView("Select an Audio File", systemImage: "waveform")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.ardvis(\.canvas))
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 1020, minHeight: 640)
+        .background(Color.ardvis(\.canvas))
+        .overlay {
+            if isDropTargeted {
+                ArdvisDropHighlight(cornerRadius: ArdvisMetrics.concentricCornerRadius())
+                    .padding(ArdvisSpacing.space4)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers: providers)
+        }
+        .inspector(isPresented: $showInspector) {
+            SettingsInspectorView(store: store)
+                .inspectorColumnWidth(min: 245, ideal: 268, max: 320)
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                Button {
+                    openAudioFiles()
+                } label: {
+                    Label("Add Files", systemImage: "plus")
+                }
+                .help("Add WAV, FLAC, AIFF, CAF, or ALAC files")
+
+                Menu {
+                    Button("Harmonic Proof Wave (24-bit WAV)") {
+                        store.generateAndQueueHarmonicWave(autoEncode: true)
+                    }
+                    Button("Chirp Sweep (FLAC → FLAC)") {
+                        store.generateAndQueueSampleFlacToFlac(autoEncode: true)
+                    }
+                } label: {
+                    Label("Proof Wave", systemImage: "waveform.badge.plus")
+                }
+                .help("Generate a synthetic sound wave or FLAC source to test lossless encoding")
+            }
+
+            ToolbarItem(placement: .principal) {
+                if store.totalCompletedCount > 0 {
+                    let savedPct = store.totalSourceBytesCompleted > 0
+                        ? (Double(store.totalOutputBytesCompleted - store.totalSourceBytesCompleted) / Double(store.totalSourceBytesCompleted)) * 100.0
+                        : 0.0
+                    HStack(spacing: ArdvisSpacing.space3) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(Color.ardvis(\.positive))
+                        Text("\(store.totalCompletedCount) Verified")
+                            .foregroundStyle(Color.ardvis(\.text))
+                        Text(String(format: "%+.1f%%", savedPct))
+                            .foregroundStyle(Color.ardvis(\.positive))
+                            .contentTransition(ArdvisMotion.numericText(value: savedPct, reduceMotion: reduceMotion))
+                    }
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .padding(.horizontal, ArdvisSpacing.space4)
+                }
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                if store.isEncodingBatch {
+                    Button {
+                        store.cancelEncoding()
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                    .ardvisContentButton()
+                } else if !store.items.isEmpty {
+                    Button {
+                        store.encodeAll()
+                    } label: {
+                        Label("Encode All", systemImage: "play.fill")
+                    }
+                    .ardvisProminentButton()
+                }
+
+                Button {
+                    withAnimation(ArdvisMotion.panel(reduceMotion: reduceMotion)) {
+                        showInspector.toggle()
+                    }
+                } label: {
+                    Label("Inspector", systemImage: "sidebar.trailing")
+                }
+                .help("Show or hide encoding settings")
+            }
+        }
+        .alert(
+            "Playback Notice",
+            isPresented: Binding(
+                get: { store.statusMessage != nil },
+                set: { if !$0 { store.statusMessage = nil } }
+            )
+        ) {
+            Button("Done", role: .cancel) { store.statusMessage = nil }
+        } message: {
+            Text(store.statusMessage ?? "")
+        }
+    }
+
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label("No Audio Files", systemImage: "waveform")
+        } actions: {
+            HStack(spacing: ArdvisSpacing.space4) {
+                Button("Add Audio Files…") {
+                    openAudioFiles()
+                }
+                .ardvisProminentButton()
+
+                Button("Try Harmonic Proof") {
+                    store.generateAndQueueHarmonicWave(autoEncode: true)
+                    store.generateAndQueueSampleFlacToFlac(autoEncode: true)
+                }
+                .ardvisContentButton()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.ardvis(\.canvas))
+    }
+
+    private func openAudioFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        var types: [UTType] = [.wav, .aiff, .audio]
+        if let flac = UTType(filenameExtension: "flac") {
+            types.append(flac)
+        }
+        panel.allowedContentTypes = types
+        if panel.runModal() == .OK {
+            store.addFiles(panel.urls, autoEncode: false)
+        }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        var accepted = false
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            accepted = true
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url: URL?
+                if let data = item as? Data {
+                    url = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let direct = item as? URL {
+                    url = direct
+                } else {
+                    url = nil
+                }
+                if let url {
+                    Task { @MainActor in
+                        store.addFiles([url], autoEncode: false)
+                    }
+                }
+            }
+        }
+        return accepted
+    }
+}

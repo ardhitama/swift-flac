@@ -1,0 +1,65 @@
+SwiftFLAC
+Copyright (C) 2026 Ardhitama
+https://github.com/ardhitama/swift-flac
+
+SwiftFLAC is free software: you can redistribute it and/or modify it under the
+terms of the GNU Affero General Public License as published by the Free
+Software Foundation, version 3 (SPDX: AGPL-3.0-only).
+
+SwiftFLAC is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE. See the GNU Affero General Public License, in the file
+LICENSE, for more details.
+
+Whoever conveys SwiftFLAC, changed or not, must offer its complete source code
+under the same license. If you modify SwiftFLAC and offer interaction with it
+remotely over a computer network, section 13 of the AGPLv3 requires you to
+prominently offer those users the Corresponding Source of your version at no
+charge. The source of each release is tagged in the repository above.
+
+
+Optional commercial license
+---------------------------
+
+Alternatively, Ardhitama offers an optional commercial license for using
+Ardhitama's original SwiftFLAC code in proprietary or closed-source products or
+services without complying with the AGPLv3. Contact Ardhitama through
+https://github.com/ardhitama/swift-flac for terms.
+
+A commercial license covers only code copyrighted by Ardhitama and does not
+grant rights to the SwiftFLAC name or icon unless agreed in writing.
+
+
+Additional term: the SwiftFLAC name and icon
+--------------------------------------------
+
+As sections 7(c) and 7(e) of the GNU Affero General Public License version 3
+allow, this license grants no rights under trademark law to the name
+"SwiftFLAC" or to the SwiftFLAC icon, and modified versions must be marked as
+different from the original. Ardhitama keeps the rights to the name and icon.
+In short:
+
+- You may use the name to refer to SwiftFLAC truthfully, for example to say
+  that your work is based on SwiftFLAC or works with it.
+- You may give away unmodified copies of an official SwiftFLAC release under
+  its name and icon.
+- A modified version must use a different name, a different icon and a
+  different bundle identifier, and must not suggest that Ardhitama made or
+  endorses it.
+- Without written permission, you may not use the name or the icon to sell,
+  advertise or promote any product or service, and that includes paid copies
+  of SwiftFLAC.
+
+These points concern the name and icon only. The rest of the GNU Affero
+General Public License is unaffected: anyone may copy, change and convey the
+code under its terms, and charge for copies, under a name and icon of their
+own.
+
+
+Text and data mining
+--------------------
+
+Ardhitama reserves the rights of text and data mining in SwiftFLAC's code and
+documentation, including their use to train or fine-tune AI models, as
+Article 4(3) of Directive (EU) 2019/790 allows where enforceable. This
+reservation is separate from the GNU Affero General Public License.

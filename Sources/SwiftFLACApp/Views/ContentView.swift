@@ -3,29 +3,34 @@ import SwiftFLAC
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor
+@Observable
+final class UIWorkspaceState {
+    var showInspector: Bool = true
+}
+
+/// Root batch converter shell.
+/// Observes ONLY `store.hasItems`, `workspace.showInspector`, and `store.statusMessage != nil`.
+/// All high-frequency queue, selection, batch-counter, and chart-tab updates are isolated
+/// inside leaf subviews so mutations never re-evaluate the split view or toolbar tree.
 struct ContentView: View {
-    @Bindable var store: EncoderStore
-    @State private var showInspector = true
+    let store: EncoderStore
+    @Bindable var workspace: UIWorkspaceState
+    let chartState: ChartSelectionState
     @State private var isDropTargeted = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
-            if store.items.isEmpty {
+            if !store.hasItems {
                 emptyState
             } else {
                 HSplitView {
                     QueueListView(store: store)
                         .frame(minWidth: 280, idealWidth: 320, maxWidth: 400)
 
-                    if let selected = store.selectedItem {
-                        ProofDetailView(store: store, item: selected)
-                            .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        ContentUnavailableView("Select an Audio File", systemImage: "waveform")
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color.ardvis(\.canvas))
-                    }
+                    DetailPaneContainer(store: store, chartState: chartState)
+                        .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
@@ -40,7 +45,7 @@ struct ContentView: View {
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
-        .inspector(isPresented: $showInspector) {
+        .inspector(isPresented: $workspace.showInspector) {
             SettingsInspectorView(store: store)
                 .inspectorColumnWidth(min: 245, ideal: 268, max: 320)
         }
@@ -51,7 +56,7 @@ struct ContentView: View {
                 } label: {
                     Label("Add Files", systemImage: "plus")
                 }
-                .help("Add WAV, FLAC, AIFF, CAF, or ALAC files")
+                .help("Add WAV, FLAC, AIFF, CAF, or ALAC files and folders")
 
                 Menu {
                     Button("Harmonic Proof Wave (24-bit WAV)") {
@@ -60,51 +65,29 @@ struct ContentView: View {
                     Button("Chirp Sweep (FLAC → FLAC)") {
                         store.generateAndQueueSampleFlacToFlac(autoEncode: true)
                     }
+                    Divider()
+                    Button("Clear Completed") {
+                        store.clearCompleted()
+                    }
+                    Button("Clear Queue", role: .destructive) {
+                        store.clearAll()
+                    }
                 } label: {
-                    Label("Proof Wave", systemImage: "waveform.badge.plus")
+                    Label("Batch", systemImage: "waveform.badge.plus")
                 }
-                .help("Generate a synthetic sound wave or FLAC source to test lossless encoding")
+                .help("Generate proof waves or clear the batch queue")
             }
 
             ToolbarItem(placement: .principal) {
-                if store.totalCompletedCount > 0 {
-                    let savedPct = store.totalSourceBytesCompleted > 0
-                        ? (Double(store.totalOutputBytesCompleted - store.totalSourceBytesCompleted) / Double(store.totalSourceBytesCompleted)) * 100.0
-                        : 0.0
-                    HStack(spacing: ArdvisSpacing.space3) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(Color.ardvis(\.positive))
-                        Text("\(store.totalCompletedCount) Verified")
-                            .foregroundStyle(Color.ardvis(\.text))
-                        Text(String(format: "%+.1f%%", savedPct))
-                            .foregroundStyle(Color.ardvis(\.positive))
-                            .contentTransition(ArdvisMotion.numericText(value: savedPct, reduceMotion: reduceMotion))
-                    }
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .padding(.horizontal, ArdvisSpacing.space4)
-                }
+                BatchToolbarSummaryView(store: store)
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                if store.isEncodingBatch {
-                    Button {
-                        store.cancelEncoding()
-                    } label: {
-                        Label("Stop", systemImage: "stop.fill")
-                    }
-                    .ardvisContentButton()
-                } else if !store.items.isEmpty {
-                    Button {
-                        store.encodeAll()
-                    } label: {
-                        Label("Encode All", systemImage: "play.fill")
-                    }
-                    .ardvisProminentButton()
-                }
+                BatchToolbarPrimaryAction(store: store)
 
                 Button {
                     withAnimation(ArdvisMotion.panel(reduceMotion: reduceMotion)) {
-                        showInspector.toggle()
+                        workspace.showInspector.toggle()
                     }
                 } label: {
                     Label("Inspector", systemImage: "sidebar.trailing")
@@ -127,7 +110,7 @@ struct ContentView: View {
 
     private var emptyState: some View {
         ContentUnavailableView {
-            Label("No Audio Files", systemImage: "waveform")
+            Label("Drop Audio Files or Folders", systemImage: "waveform")
         } actions: {
             HStack(spacing: ArdvisSpacing.space4) {
                 Button("Add Audio Files…") {
@@ -182,5 +165,69 @@ struct ContentView: View {
             }
         }
         return accepted
+    }
+}
+
+/// Scoped detail pane observer — only invalidates when `store.selectedItem` changes.
+private struct DetailPaneContainer: View {
+    let store: EncoderStore
+    let chartState: ChartSelectionState
+
+    var body: some View {
+        if let selected = store.selectedItem {
+            ProofDetailView(store: store, item: selected, chartState: chartState)
+        } else {
+            ContentUnavailableView("Select an Audio File", systemImage: "waveform")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.ardvis(\.canvas))
+        }
+    }
+}
+
+/// Scoped toolbar summary — observes O(1) cached counters only.
+private struct BatchToolbarSummaryView: View {
+    let store: EncoderStore
+
+    var body: some View {
+        if store.totalCompletedCount > 0 {
+            let savedPct = store.totalSourceBytesCompleted > 0
+                ? (Double(store.totalOutputBytesCompleted - store.totalSourceBytesCompleted) / Double(store.totalSourceBytesCompleted)) * 100.0
+                : 0.0
+            HStack(spacing: ArdvisSpacing.space3) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(Color.ardvis(\.positive))
+                Text("\(store.totalCompletedCount) Verified")
+                    .foregroundStyle(Color.ardvis(\.text))
+                    .monospacedDigit()
+                Text(String(format: "%+.1f%%", savedPct))
+                    .foregroundStyle(Color.ardvis(\.positive))
+                    .monospacedDigit()
+            }
+            .font(.system(size: 12, weight: .medium, design: .monospaced))
+            .padding(.horizontal, ArdvisSpacing.space4)
+        }
+    }
+}
+
+/// Scoped toolbar primary batch button — observes ONLY `isEncodingBatch` and `hasItems`.
+private struct BatchToolbarPrimaryAction: View {
+    let store: EncoderStore
+
+    var body: some View {
+        if store.isEncodingBatch {
+            Button {
+                store.cancelEncoding()
+            } label: {
+                Label("Stop", systemImage: "stop.fill")
+            }
+            .ardvisContentButton()
+        } else if store.hasItems {
+            Button {
+                store.encodeAll()
+            } label: {
+                Label("Convert All", systemImage: "play.fill")
+            }
+            .ardvisProminentButton()
+        }
     }
 }

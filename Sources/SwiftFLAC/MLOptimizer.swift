@@ -337,7 +337,8 @@ public enum MLOptimizer {
         maxPartitionOrder: Int,
         allowEscape: Bool,
         steps: Int = 24,
-        accelMode: AccelerationMode = .auto
+        accelMode: AccelerationMode = .auto,
+        trackRiceCost: Bool = false
     ) -> GradientLPCResult {
         let p = initialCoeffs.count
         let rCount = n - p
@@ -437,11 +438,15 @@ public enum MLOptimizer {
         var partEscaped = [Bool](repeating: false, count: 1)
         var partMaxAbs = [Double](repeating: 1.0, count: 1)
 
+        var lowestRiceCost = Int.max
+        var lowestRateModel: [Double] = []
         func refreshPartitionLayout() {
             var overflow = false
             for i in 0..<rCount {
-                let r = signedRes[i].rounded()
-                if r <= Double(Int32.min) || r > Double(Int32.max) {
+                // FLAC subtracts floor(prediction) from an integer sample.
+                // Before coefficient quantization this is ceil(sample - prediction).
+                let r = signedRes[i].rounded(trackRiceCost ? .up : .toNearestOrAwayFromZero)
+                if !r.isFinite || r <= Double(Int32.min) || r > Double(Int32.max) {
                     overflow = true
                     break
                 }
@@ -456,6 +461,10 @@ public enum MLOptimizer {
                     maxPartitionOrder: min(maxPartitionOrder, 10),
                     allowEscape: allowEscape
                 )
+            }
+            if trackRiceCost && enc.totalBits < lowestRiceCost {
+                lowestRiceCost = enc.totalBits
+                lowestRateModel = a
             }
             activeEncoding = enc
             activePartCount = 1 << enc.partitionOrder
@@ -516,7 +525,7 @@ public enum MLOptimizer {
             }
             if absSum <= 1e-6 { break }
 
-            if step == 0 || step % 8 == 0 {
+            if step % (trackRiceCost ? 4 : 8) == 0 {
                 refreshPartitionLayout()
             }
 
@@ -608,6 +617,9 @@ public enum MLOptimizer {
         // Collect final and best continuous trajectories.
         var models: [[Double]] = snapshots
         models.append(bestA)
+        if !lowestRateModel.isEmpty && !models.contains(lowestRateModel) {
+            models.append(lowestRateModel)
+        }
         if a != bestA {
             models.append(a)
         }

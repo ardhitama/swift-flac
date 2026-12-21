@@ -121,10 +121,19 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
         }
     }
 
+    // Split each sum into two exact uint reductions. At most 256 lanes
+    // contribute and a FLAC block has at most 65535 folded 32-bit values.
+    inline ulong sum_folded(ulong value) {
+        uint low = simd_sum(uint(value & 0xffffffUL));
+        uint high = simd_sum(uint(value >> 24));
+        return ulong(low) + (ulong(high) << 24);
+    }
+
     // Kernel 2: 256-thread cooperative exact partitioned Rice / Rice2 bit-cost calculation.
     // 1 threadgroup of 256 threads per candidate:
-    //   - For partition counts <= 32: all 256 threads cooperatively reduce each partition.
-    //   - For partition counts > 32: threads process partitions in parallel and reduce totals.
+    // Use the whole threadgroup for 1..4 partitions. For larger
+    // counts reduce each partition in one SIMD group, or one lane
+    // for very short partitions.
     kernel void qlp_score_rice_coop(
         device const int* residuals [[buffer(0)]],
         device const GPUCandidate* candidates [[buffer(1)]],
@@ -132,6 +141,7 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
         device const int* invalidFlags [[buffer(3)]],
         device GPUResult* results [[buffer(4)]],
         uint tid [[thread_index_in_threadgroup]],
+        uint simdWidth [[threads_per_simdgroup]],
         uint tgid [[threadgroup_position_in_grid]]
     ) {
         int candIdx = int(tgid);
@@ -177,7 +187,7 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
             long shortTotal = 6L;
             long longTotal = 6L;
 
-            if (count <= 32) {
+            if (count <= 4) {
                 // Sample-parallel path: all 256 threads cooperate on each partition.
                 int start = 0;
                 for (int p = 0; p < count; ++p) {
@@ -284,20 +294,27 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
                     start = end;
                 }
             } else {
-                // Partition-parallel path: 256 threads score distinct partitions simultaneously.
+                // Long partitions benefit from coalesced reads. Every lane
+                // in a group follows the same branch after each reduction.
+                int team = width >= 16 ? int(simdWidth) : 1;
+                int lane = int(tid) % team;
                 ulong myShort = 0UL;
                 ulong myLong = 0UL;
-                for (int p = int(tid); p < count; p += 256) {
+                for (int p = int(tid) / team; p < count; p += 256 / team) {
                     int start = max(0, p * width - order);
                     int end = (p + 1) * width - order;
                     int n = end - start;
 
                     ulong sum = 0UL;
                     uint largest = 0u;
-                    for (int i = start; i < end; ++i) {
+                    for (int i = start + lane; i < end; i += team) {
                         uint u = zigzag_u32(base[i]);
                         sum += ulong(u);
                         largest = max(largest, u);
+                    }
+                    if (team > 1) {
+                        sum = sum_folded(sum);
+                        largest = simd_max(largest);
                     }
                     int widthBits = (largest == 0u) ? 0 : (32 - clz(largest));
                     long escapeCost = (allowEscape && widthBits <= 31)
@@ -311,11 +328,16 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
                         ulong mean = sum / ulong(n);
                         int lo = clamp(62 - int(clz(mean)), 0, 30);
                         ulong a = 0UL, b = 0UL, c = 0UL;
-                        for (int i = start; i < end; ++i) {
+                        for (int i = start + lane; i < end; i += team) {
                             uint q = zigzag_u32(base[i]) >> uint(lo);
                             a += ulong(q);
                             b += ulong(q >> 1);
                             c += ulong(q >> 2);
+                        }
+                        if (team > 1) {
+                            a = sum_folded(a);
+                            b = sum_folded(b);
+                            c = sum_folded(c);
                         }
                         k = lo;
                         cost = long(n) * long(1 + lo) + long(a);
@@ -325,12 +347,14 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
                         if (lo < 29 && lastCost < cost) { k = lo + 2; cost = lastCost; }
                         if (k > 14) {
                             ulong q14 = 0UL;
-                            for (int i = start; i < end; ++i) {
+                            for (int i = start + lane; i < end; i += team) {
                                 q14 += ulong(zigzag_u32(base[i]) >> 14u);
                             }
+                            if (team > 1) q14 = sum_folded(q14);
                             cost14 = 15L * long(n) + long(q14);
                         }
                     }
+                    if (lane != 0) continue;
                     long shortCost = (k > 14) ? cost14 : cost;
                     myShort += ulong(4L + min(escapeCost, shortCost));
                     myLong += ulong(5L + min(escapeCost, cost));

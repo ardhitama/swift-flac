@@ -64,11 +64,13 @@ def main():
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"), help="also verify with FFmpeg (auto-detected)")
     parser.add_argument("--core-audio", action="store_true", help="also verify with macOS afconvert")
     parser.add_argument("--subset", action="store_true")
+    parser.add_argument("--accel", choices=["auto", "cpu", "accelerate", "metal"], default="auto")
+    parser.add_argument("--ml-mode", choices=["auto", "off", "optimize"], default="auto")
     parser.add_argument("--profile", action="append", choices=["fast", "balanced", "max", "ultra"])
     args = parser.parse_args()
     profiles = args.profile or ["ultra"]
     totals = [0] * (1 + len(profiles))
-    decoders = ["flac"]
+    decoders = ["SwiftFLAC", "flac"]
     if args.ffmpeg:
         decoders.append("FFmpeg")
     if args.core_audio:
@@ -81,7 +83,8 @@ def main():
             sizes = [len(source[-1])]
             for profile in profiles:
                 output = Path(directory) / f"{path.stem}-{profile}.flac"
-                cmd = [args.encoder, path, output, "--profile", profile]
+                cmd = [args.encoder, path, output, "--profile", profile, "--verify",
+                       "--accel", args.accel, "--ml-mode", args.ml_mode]
                 if args.subset:
                     cmd.append("--subset")
                 subprocess.run(cmd, check=True)

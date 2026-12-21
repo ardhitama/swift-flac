@@ -37,6 +37,20 @@ public struct ArdvisTheme: Sendable, Equatable {
 
     public var chromeAccent: Color { accent.opacity(0.75) }
 
+    /// Fast pre-resolved sRGB colors for high-frequency `Canvas` draw paths
+    /// (avoids dynamic `NSColor(name:)` appearance provider overhead per loop iteration).
+    public enum CanvasColors {
+        public static let grid = Color(.sRGB, red: 0.63, green: 0.63, blue: 0.67, opacity: 0.16)
+        public static let axis = Color(.sRGB, red: 0.63, green: 0.63, blue: 0.67, opacity: 0.24)
+        public static let primary = Color(.sRGB, red: 0x68 / 255.0, green: 0x97 / 255.0, blue: 0xED / 255.0, opacity: 1.0)
+        public static let primaryFill = Color(.sRGB, red: 0x68 / 255.0, green: 0x97 / 255.0, blue: 0xED / 255.0, opacity: 0.18)
+        public static let secondary = Color(.sRGB, red: 0xE2 / 255.0, green: 0xC0 / 255.0, blue: 0x8D / 255.0, opacity: 1.0)
+        public static let secondaryBar = Color(.sRGB, red: 0xE2 / 255.0, green: 0xC0 / 255.0, blue: 0x8D / 255.0, opacity: 0.85)
+        public static let primaryBar = Color(.sRGB, red: 0x68 / 255.0, green: 0x97 / 255.0, blue: 0xED / 255.0, opacity: 0.85)
+        public static let highlightBar = Color(.sRGB, red: 0xC6 / 255.0, green: 0x78 / 255.0, blue: 0xDD / 255.0, opacity: 0.85)
+        public static let positiveBar = Color(.sRGB, red: 0x73 / 255.0, green: 0xC9 / 255.0, blue: 0x90 / 255.0, opacity: 0.85)
+    }
+
     @MainActor public static func applyToApplication() {
         NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
     }
@@ -89,12 +103,26 @@ public struct ArdvisTheme: Sendable, Equatable {
             color.usingColorSpace(.sRGB)?.getRed(&r, green: &g, blue: &b, alpha: &a)
             return SIMD4(r, g, b, a)
         }
+        // Cache per appearance name so repeated draw calls don't re-convert sRGB every frame.
+        let lock = NSLock()
+        var cache: [NSAppearance.Name: NSColor] = [:]
         return Color(nsColor: NSColor(name: nil) { appearance in
+            let key = appearance.name
+            lock.lock()
+            if let hit = cache[key] {
+                lock.unlock()
+                return hit
+            }
+            lock.unlock()
             var mixed = SIMD4<Double>(repeating: 0)
             appearance.performAsCurrentDrawingAppearance {
                 mixed = nsLayers.dropFirst().reduce(components(nsLayers[0])) { over($0, components($1)) }
             }
-            return NSColor(srgbRed: mixed.x, green: mixed.y, blue: mixed.z, alpha: mixed.w)
+            let resolved = NSColor(srgbRed: mixed.x, green: mixed.y, blue: mixed.z, alpha: mixed.w)
+            lock.lock()
+            cache[key] = resolved
+            lock.unlock()
+            return resolved
         })
     }
 
@@ -176,11 +204,6 @@ public enum ArdvisMotion {
     public static func arrival(reduceMotion: Bool) -> Animation? {
         reduceMotion ? nil : .easeOut(duration: 0.20)
     }
-
-    public static func numericText(value: Double? = nil, reduceMotion: Bool) -> ContentTransition {
-        if reduceMotion { return .identity }
-        return value.map { .numericText(value: $0) } ?? .numericText()
-    }
 }
 
 /// Capsule while row-tall, preserving `rowCornerRadius` when rows wrap taller.
@@ -217,6 +240,42 @@ public struct ArdvisDropHighlight: View {
             .fill(Color.ardvis(\.chromeAccent).opacity(0.16))
             .strokeBorder(Color.ardvis(\.chromeAccent), lineWidth: ArdvisMetrics.lineWidth)
             .allowsHitTesting(false)
+    }
+}
+
+/// Pure SwiftUI 32 pt capsule segmented picker (following Cleven's `ArdvisSegmentedPicker` spec).
+/// Avoids AppKit `NSSegmentedControl` `updateNSView` layout overhead and keeps exact 32 pt height.
+public struct ArdvisSegmentedPicker<Option: Hashable & Identifiable>: View {
+    let options: [Option]
+    let title: (Option) -> String
+    @Binding var selection: Option
+
+    public init(options: [Option], selection: Binding<Option>, title: @escaping (Option) -> String) {
+        self.options = options
+        self._selection = selection
+        self.title = title
+    }
+
+    public var body: some View {
+        HStack(spacing: ArdvisSpacing.space1) {
+            ForEach(options) { option in
+                let isSelected = option == selection
+                Button {
+                    selection = option
+                } label: {
+                    Text(title(option))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(isSelected ? Color.ardvis(\.text) : Color.ardvis(\.secondaryText))
+                        .padding(.horizontal, ArdvisSpacing.space5)
+                        .frame(height: ArdvisMetrics.controlVisualSize - ArdvisSpacing.space2)
+                        .background(isSelected ? Color.ardvis(\.selection) : Color.clear, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(ArdvisSpacing.space1)
+        .background(Color.ardvis(\.canvas), in: Capsule())
     }
 }
 

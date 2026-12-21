@@ -2,7 +2,7 @@ import AppKit
 import SwiftFLAC
 import SwiftUI
 
-private enum ProofChartTab: String, CaseIterable, Identifiable {
+enum ProofChartTab: String, CaseIterable, Identifiable {
     case waveform = "Waveform"
     case spectrum = "Spectrum"
     case frames = "Frames"
@@ -10,13 +10,21 @@ private enum ProofChartTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-struct ProofDetailView: View {
-    @Bindable var store: EncoderStore
-    let item: AudioJobItem
+/// Isolated observation state for the proof chart tab switcher so changing tabs
+/// ONLY invalidates `ProofChartCardView` — never `ContentView`, `QueueListView`,
+/// `SettingsInspectorView`, or `ProofDetailView` metrics/metadata.
+@MainActor
+@Observable
+final class ChartSelectionState {
+    var tab: ProofChartTab = .waveform
+}
 
-    @State private var chartTab: ProofChartTab = .waveform
+struct ProofDetailView: View {
+    let store: EncoderStore
+    let item: AudioJobItem
+    let chartState: ChartSelectionState
+
     @State private var copiedMD5 = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ScrollView {
@@ -25,13 +33,11 @@ struct ProofDetailView: View {
 
                 switch item.state {
                 case .completed(let report):
-                    metricsGrid(report)
-                    visualizationCard(report)
+                    metricsRow(report)
+                    ProofChartCardView(report: report, chartState: chartState)
                     streamDetailsCard(report)
-                case .encoding(let started):
-                    encodingPlaceholder(since: started)
-                case .reading, .verifying:
-                    encodingPlaceholder(since: Date())
+                case .encoding:
+                    encodingPlaceholder
                 case .queued:
                     queuedPlaceholder
                 case .failed(let message):
@@ -40,6 +46,8 @@ struct ProofDetailView: View {
             }
             .padding(ArdvisSpacing.space7)
         }
+        // Keep selected-file detail swaps crisp without triggering CPU glyph interpolation.
+        .transaction { $0.animation = nil }
         .background(Color.ardvis(\.canvas))
     }
 
@@ -71,58 +79,17 @@ struct ProofDetailView: View {
 
             Spacer()
 
-            HStack(spacing: ArdvisSpacing.space4) {
-                if let report = item.state.report {
-                    Button {
-                        store.togglePlayback(for: item)
-                    } label: {
-                        Label(
-                            store.playingItemID == item.id ? "Stop" : "Play",
-                            systemImage: store.playingItemID == item.id ? "stop.fill" : "play.fill"
-                        )
-                    }
-                    .ardvisContentButton()
-                    .fixedSize()
-
-                    Button {
-                        NSWorkspace.shared.activateFileViewerSelecting([report.outputURL])
-                    } label: {
-                        Label("Reveal", systemImage: "folder")
-                    }
-                    .ardvisContentButton()
-                    .fixedSize()
-                    .help("Reveal encoded FLAC in Finder")
-                }
-
-                Button(item.state.isCompleted ? "Re-encode" : "Encode") {
-                    store.encodeSingle(item)
-                }
-                .ardvisProminentButton()
-                .fixedSize()
-                .disabled(item.state.isRunning)
-            }
+            DetailHeaderActions(store: store, item: item)
         }
     }
 
-    private func metricsGrid(_ report: EncodeJobReport) -> some View {
-        let cols = [
-            GridItem(.flexible(), spacing: ArdvisSpacing.space5),
-            GridItem(.flexible(), spacing: ArdvisSpacing.space5),
-            GridItem(.flexible(), spacing: ArdvisSpacing.space5),
-            GridItem(.flexible(), spacing: ArdvisSpacing.space5),
-        ]
-        let frameWord = report.stats.frameCount == 1 ? "Frame" : "Frames"
-        let blockDetail = report.stats.minBlockSize == report.stats.maxBlockSize
-            ? "\(report.stats.minBlockSize) · \(report.stats.usedVariableBlockSize ? "Var" : "Fixed")"
-            : "\(report.stats.minBlockSize)–\(report.stats.maxBlockSize) · Var"
-        let sizeDetail = report.sourceFormat == .flac
-            ? String(format: "%+.1f%% vs FLAC", report.deltaPercentVsSource)
-            : String(format: "%.1f%% of PCM", report.compressionPercentOfPCM)
-        return LazyVGrid(columns: cols, spacing: ArdvisSpacing.space5) {
+    /// Static 4-column HStack avoids LazyVGrid dynamic grid sizing inside ScrollView.
+    private func metricsRow(_ report: EncodeJobReport) -> some View {
+        HStack(spacing: ArdvisSpacing.space5) {
             MetricTile(
                 title: "OUTPUT SIZE",
-                value: ByteFormat.format(report.outputBytes),
-                detail: sizeDetail,
+                value: report.outputSizeText,
+                detail: report.sizeDetailText,
                 accent: Color.ardvis(\.positive)
             )
             MetricTile(
@@ -133,59 +100,16 @@ struct ProofDetailView: View {
             )
             MetricTile(
                 title: "FRAMING",
-                value: "\(report.stats.frameCount) \(frameWord)",
-                detail: blockDetail,
+                value: report.framingValueText,
+                detail: report.framingDetailText,
                 accent: Color.ardvis(\.text)
             )
             MetricTile(
                 title: "PROFILE & TIME",
-                value: String(format: "%.2fs", report.elapsedSeconds),
-                detail: "\(report.profile.rawValue.capitalized)\(report.subset ? " · Subset" : " · \(report.acceleration.rawValue)")",
+                value: report.elapsedText,
+                detail: report.profileDetailText,
                 accent: Color.ardvis(\.info)
             )
-        }
-    }
-
-    private func visualizationCard(_ report: EncodeJobReport) -> some View {
-        VStack(alignment: .leading, spacing: ArdvisSpacing.space5) {
-            HStack {
-                Text(tabHeaderTitle)
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Color.ardvis(\.text))
-                    .lineLimit(1)
-
-                Spacer()
-
-                Picker("View", selection: $chartTab) {
-                    ForEach(ProofChartTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 230)
-            }
-
-            switch chartTab {
-            case .waveform:
-                WaveformProofCanvas(signal: report.signal, maxError: report.maxSampleError)
-                    .frame(height: 230)
-            case .spectrum:
-                SpectrumProofCanvas(signal: report.signal)
-                    .frame(height: 230)
-            case .frames:
-                FrameMapCanvas(frames: report.decodedFrames, totalSamples: report.totalFrames, channels: report.channelCount, bps: report.bitsPerSample)
-                    .frame(height: 230)
-            }
-        }
-        .ardvisCard()
-    }
-
-    private var tabHeaderTitle: String {
-        switch chartTab {
-        case .waveform: return "WAVEFORM & ZERO-ERROR RESIDUAL"
-        case .spectrum: return "HARMONIC FFT SPECTRUM (vDSP)"
-        case .frames: return "ADAPTIVE FRAME BITRATE MAP"
         }
     }
 
@@ -201,14 +125,10 @@ struct ProofDetailView: View {
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(report.streamInfo.md5Hex, forType: .string)
-                    withAnimation(ArdvisMotion.status(reduceMotion: reduceMotion)) {
-                        copiedMD5 = true
-                    }
+                    copiedMD5 = true
                     Task {
                         try? await Task.sleep(for: .seconds(1.5))
-                        withAnimation(ArdvisMotion.status(reduceMotion: reduceMotion)) {
-                            copiedMD5 = false
-                        }
+                        copiedMD5 = false
                     }
                 } label: {
                     Label(copiedMD5 ? "Copied MD5" : "Copy MD5", systemImage: copiedMD5 ? "checkmark" : "doc.on.doc")
@@ -223,11 +143,10 @@ struct ProofDetailView: View {
             VStack(spacing: ArdvisSpacing.space3) {
                 detailRow("Output File", report.outputURL.lastPathComponent)
                 detailRow("STREAMINFO MD5", report.streamInfo.md5Hex)
-                detailRow("Format", "\(report.sampleRate) Hz · \(report.bitsPerSample)-bit · \(report.channelCount) ch · \(report.totalFrames) samples")
-                detailRow("Spectral ΔMax", String(format: "%.6f dB (0 Hz – %.1f kHz)", report.signal.maxSpectrumDeltaDB, report.signal.nyquistHz / 1000.0))
-                let assigns = report.stats.channelAssignmentCounts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "  ")
-                if !assigns.isEmpty {
-                    detailRow("Stereo Decorrelation", assigns)
+                detailRow("Format", report.formatFullText)
+                detailRow("Spectral ΔMax", report.spectralDeltaText)
+                if !report.stereoSummaryText.isEmpty {
+                    detailRow("Stereo Decorrelation", report.stereoSummaryText)
                 }
             }
         }
@@ -249,11 +168,11 @@ struct ProofDetailView: View {
         }
     }
 
-    private func encodingPlaceholder(since date: Date) -> some View {
+    private var encodingPlaceholder: some View {
         VStack(spacing: ArdvisSpacing.space5) {
             ProgressView()
                 .controlSize(.regular)
-            Text("Encoding with \(store.profile.rawValue.capitalized) profile…")
+            Text("Converting with \(store.profile.rawValue.capitalized) profile…")
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(Color.ardvis(\.text))
             Text("Running Accelerate/AMX, NEON SIMD, and Metal GPU optimization.")
@@ -266,9 +185,9 @@ struct ProofDetailView: View {
 
     private var queuedPlaceholder: some View {
         ContentUnavailableView {
-            Label("Ready to Encode", systemImage: "waveform.path.ecg")
+            Label("Ready to Convert", systemImage: "waveform.path.ecg")
         } actions: {
-            Button("Encode Now") {
+            Button("Convert Now") {
                 store.encodeSingle(item)
             }
             .ardvisProminentButton()
@@ -279,7 +198,7 @@ struct ProofDetailView: View {
 
     private func failedCard(_ message: String) -> some View {
         VStack(alignment: .leading, spacing: ArdvisSpacing.space4) {
-            Label("Encoding Failed", systemImage: "exclamationmark.triangle.fill")
+            Label("Conversion Failed", systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Color.ardvis(\.destructive))
             Text(message)
@@ -299,7 +218,88 @@ struct ProofDetailView: View {
     }
 }
 
-private struct MetricTile: View {
+/// Scoped action buttons so playback state (`store.playingItemID`) only invalidates this button strip.
+private struct DetailHeaderActions: View {
+    let store: EncoderStore
+    let item: AudioJobItem
+
+    var body: some View {
+        HStack(spacing: ArdvisSpacing.space4) {
+            if let report = item.state.report {
+                let isPlaying = store.playingItemID == item.id
+                Button {
+                    store.togglePlayback(for: item)
+                } label: {
+                    Label(isPlaying ? "Stop" : "Play", systemImage: isPlaying ? "stop.fill" : "play.fill")
+                }
+                .ardvisContentButton()
+                .fixedSize()
+
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([report.outputURL])
+                } label: {
+                    Label("Reveal", systemImage: "folder")
+                }
+                .ardvisContentButton()
+                .fixedSize()
+                .help("Reveal encoded FLAC in Finder")
+            }
+
+            Button(item.state.isCompleted ? "Re-encode" : "Encode") {
+                store.encodeSingle(item)
+            }
+            .ardvisProminentButton()
+            .fixedSize()
+            .disabled(item.state.isRunning)
+        }
+    }
+}
+
+/// Scoped proof chart card — ONLY view observing `ChartSelectionState.tab`.
+private struct ProofChartCardView: View {
+    let report: EncodeJobReport
+    @Bindable var chartState: ChartSelectionState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ArdvisSpacing.space5) {
+            HStack {
+                Text(tabHeaderTitle)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.ardvis(\.text))
+                    .lineLimit(1)
+
+                Spacer()
+
+                ArdvisSegmentedPicker(options: ProofChartTab.allCases, selection: $chartState.tab) {
+                    $0.rawValue
+                }
+            }
+
+            switch chartState.tab {
+            case .waveform:
+                WaveformProofCanvas(signal: report.signal, maxError: report.maxSampleError)
+                    .frame(height: 230)
+            case .spectrum:
+                SpectrumProofCanvas(signal: report.signal)
+                    .frame(height: 230)
+            case .frames:
+                FrameMapCanvas(bars: report.signal.frameBars, frameCount: report.decodedFrameCount)
+                    .frame(height: 230)
+            }
+        }
+        .ardvisCard()
+    }
+
+    private var tabHeaderTitle: String {
+        switch chartState.tab {
+        case .waveform: return "WAVEFORM & ZERO-ERROR RESIDUAL"
+        case .spectrum: return "HARMONIC FFT SPECTRUM (vDSP)"
+        case .frames: return "ADAPTIVE FRAME BITRATE MAP"
+        }
+    }
+}
+
+private struct MetricTile: View, Equatable {
     let title: String
     let value: String
     let detail: String
@@ -313,6 +313,7 @@ private struct MetricTile: View {
             Text(value)
                 .font(.system(size: 18, weight: .semibold, design: .monospaced))
                 .foregroundStyle(accent)
+                .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
             Text(detail)
@@ -330,62 +331,53 @@ private struct MetricTile: View {
     }
 }
 
-// MARK: - Signal Proof Canvases (Native 120Hz SwiftUI Canvas)
+// MARK: - GPU-Backed Async Signal Proof Canvases
 
-private struct WaveformProofCanvas: View {
+private struct WaveformProofCanvas: View, Equatable {
     let signal: AudioSignalSnapshot
     let maxError: Int64
 
     var body: some View {
         VStack(spacing: ArdvisSpacing.space4) {
-            Canvas { ctx, size in
-                let midY = size.height / 2
-                // Zero hairline
+            Canvas(rendersAsynchronously: true) { ctx, size in
+                let midY = size.height * 0.5
                 var axis = Path()
                 axis.move(to: CGPoint(x: 0, y: midY))
                 axis.addLine(to: CGPoint(x: size.width, y: midY))
-                ctx.stroke(axis, with: .color(Color.ardvis(\.secondaryText).opacity(0.22)), lineWidth: 1)
+                ctx.stroke(axis, with: .color(ArdvisTheme.CanvasColors.axis), lineWidth: 1)
 
                 let n = signal.zoomOriginal.count
                 guard n >= 2 else { return }
+                let xStep = size.width / CGFloat(n - 1)
+                let yScale = size.height * 0.44
 
                 var origPath = Path()
                 var decPath = Path()
-                for i in 0..<n {
-                    let x = CGFloat(i) / CGFloat(n - 1) * size.width
-                    let yO = midY - CGFloat(signal.zoomOriginal[i]) * (size.height * 0.44)
-                    let yD = midY - CGFloat(signal.zoomDecoded[i]) * (size.height * 0.44)
-                    if i == 0 {
-                        origPath.move(to: CGPoint(x: x, y: yO))
-                        decPath.move(to: CGPoint(x: x, y: yD))
-                    } else {
-                        origPath.addLine(to: CGPoint(x: x, y: yO))
-                        decPath.addLine(to: CGPoint(x: x, y: yD))
-                    }
+                origPath.move(to: CGPoint(x: 0, y: midY - signal.zoomOriginal[0] * yScale))
+                decPath.move(to: CGPoint(x: 0, y: midY - signal.zoomDecoded[0] * yScale))
+                for i in 1..<n {
+                    let x = CGFloat(i) * xStep
+                    origPath.addLine(to: CGPoint(x: x, y: midY - signal.zoomOriginal[i] * yScale))
+                    decPath.addLine(to: CGPoint(x: x, y: midY - signal.zoomDecoded[i] * yScale))
                 }
-                ctx.stroke(origPath, with: .color(Color.ardvis(\.spectrumPrimary)), lineWidth: 2.2)
-                ctx.stroke(decPath, with: .color(Color.ardvis(\.spectrumSecondary)), style: StrokeStyle(lineWidth: 1.4, dash: [5, 4]))
+                ctx.stroke(origPath, with: .color(ArdvisTheme.CanvasColors.primary), lineWidth: 2.2)
+                ctx.stroke(decPath, with: .color(ArdvisTheme.CanvasColors.secondary), style: StrokeStyle(lineWidth: 1.4, dash: [5, 4]))
             }
             .frame(height: 158)
 
-            // Exact Difference Residual Bar (0 LSB)
             HStack(spacing: ArdvisSpacing.space4) {
                 Text("e[n] = x̂ − x")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Color.ardvis(\.secondaryText))
 
-                GeometryReader { geo in
-                    ZStack {
-                        Capsule()
-                            .fill(Color.ardvis(\.canvas))
-                        Rectangle()
-                            .fill(Color.ardvis(\.positive))
-                            .frame(height: 2)
-                            .padding(.horizontal, 6)
-                    }
-                    .frame(width: geo.size.width, height: geo.size.height)
+                ZStack {
+                    Capsule().fill(Color.ardvis(\.canvas))
+                    Rectangle()
+                        .fill(Color.ardvis(\.positive))
+                        .frame(height: 2)
+                        .padding(.horizontal, 6)
                 }
-                .frame(height: 16)
+                .frame(maxWidth: .infinity, maxHeight: 16)
 
                 Text("Max |Δ| = \(maxError) LSB")
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
@@ -393,8 +385,8 @@ private struct WaveformProofCanvas: View {
             }
 
             HStack(spacing: ArdvisSpacing.space6) {
-                LegendSwatch(color: Color.ardvis(\.spectrumPrimary), label: "Original PCM")
-                LegendSwatch(color: Color.ardvis(\.spectrumSecondary), label: "Decoded FLAC (overlay)", dashed: true)
+                LegendSwatch(color: ArdvisTheme.CanvasColors.primary, label: "Original PCM")
+                LegendSwatch(color: ArdvisTheme.CanvasColors.secondary, label: "Decoded FLAC (overlay)", dashed: true)
                 LegendSwatch(color: Color.ardvis(\.positive), label: "Residual Error = 0 LSB")
                 Spacer()
             }
@@ -402,58 +394,56 @@ private struct WaveformProofCanvas: View {
     }
 }
 
-private struct SpectrumProofCanvas: View {
+private struct SpectrumProofCanvas: View, Equatable {
     let signal: AudioSignalSnapshot
 
     var body: some View {
         VStack(spacing: ArdvisSpacing.space4) {
-            Canvas { ctx, size in
-                let minDB: Float = -144
-                let maxDB: Float = 0
-
-                for db in [0, -36, -72, -108, -144] {
-                    let y = size.height - CGFloat((Float(db) - minDB) / (maxDB - minDB)) * size.height
-                    var grid = Path()
+            Canvas(rendersAsynchronously: true) { ctx, size in
+                var grid = Path()
+                for step in 0...4 {
+                    let y = CGFloat(step) * 0.25 * size.height
                     grid.move(to: CGPoint(x: 0, y: y))
                     grid.addLine(to: CGPoint(x: size.width, y: y))
-                    ctx.stroke(grid, with: .color(Color.ardvis(\.secondaryText).opacity(0.15)), lineWidth: 1)
                 }
+                ctx.stroke(grid, with: .color(ArdvisTheme.CanvasColors.grid), lineWidth: 1)
 
-                let n = signal.spectrumOriginalDB.count
+                let n = signal.spectrumOriginalNorm.count
                 guard n >= 2 else { return }
+                let xStep = size.width / CGFloat(n - 1)
+                let h = size.height
 
                 var origPath = Path()
                 var fillPath = Path()
                 var decPath = Path()
-                for i in 0..<n {
-                    let x = CGFloat(i) / CGFloat(n - 1) * size.width
-                    let dO = max(minDB, min(maxDB, signal.spectrumOriginalDB[i]))
-                    let dD = max(minDB, min(maxDB, signal.spectrumDecodedDB[i]))
-                    let yO = size.height - CGFloat((dO - minDB) / (maxDB - minDB)) * size.height
-                    let yD = size.height - CGFloat((dD - minDB) / (maxDB - minDB)) * size.height
-                    if i == 0 {
-                        origPath.move(to: CGPoint(x: x, y: yO))
-                        fillPath.move(to: CGPoint(x: x, y: size.height))
-                        fillPath.addLine(to: CGPoint(x: x, y: yO))
-                        decPath.move(to: CGPoint(x: x, y: yD))
-                    } else {
-                        origPath.addLine(to: CGPoint(x: x, y: yO))
-                        fillPath.addLine(to: CGPoint(x: x, y: yO))
-                        decPath.addLine(to: CGPoint(x: x, y: yD))
-                    }
+
+                let y0O = h - signal.spectrumOriginalNorm[0] * h
+                let y0D = h - signal.spectrumDecodedNorm[0] * h
+                origPath.move(to: CGPoint(x: 0, y: y0O))
+                fillPath.move(to: CGPoint(x: 0, y: h))
+                fillPath.addLine(to: CGPoint(x: 0, y: y0O))
+                decPath.move(to: CGPoint(x: 0, y: y0D))
+
+                for i in 1..<n {
+                    let x = CGFloat(i) * xStep
+                    let yO = h - signal.spectrumOriginalNorm[i] * h
+                    let yD = h - signal.spectrumDecodedNorm[i] * h
+                    origPath.addLine(to: CGPoint(x: x, y: yO))
+                    fillPath.addLine(to: CGPoint(x: x, y: yO))
+                    decPath.addLine(to: CGPoint(x: x, y: yD))
                 }
-                fillPath.addLine(to: CGPoint(x: size.width, y: size.height))
+                fillPath.addLine(to: CGPoint(x: size.width, y: h))
                 fillPath.closeSubpath()
 
-                ctx.fill(fillPath, with: .color(Color.ardvis(\.spectrumPrimary).opacity(0.18)))
-                ctx.stroke(origPath, with: .color(Color.ardvis(\.spectrumPrimary)), lineWidth: 2.0)
-                ctx.stroke(decPath, with: .color(Color.ardvis(\.spectrumSecondary)), style: StrokeStyle(lineWidth: 1.3, dash: [4, 3]))
+                ctx.fill(fillPath, with: .color(ArdvisTheme.CanvasColors.primaryFill))
+                ctx.stroke(origPath, with: .color(ArdvisTheme.CanvasColors.primary), lineWidth: 2.0)
+                ctx.stroke(decPath, with: .color(ArdvisTheme.CanvasColors.secondary), style: StrokeStyle(lineWidth: 1.3, dash: [4, 3]))
             }
             .frame(height: 186)
 
             HStack(spacing: ArdvisSpacing.space6) {
-                LegendSwatch(color: Color.ardvis(\.spectrumPrimary), label: "Source FFT (0–\(Int(signal.nyquistHz / 1000)) kHz)")
-                LegendSwatch(color: Color.ardvis(\.spectrumSecondary), label: "Decoded FFT (coincident)", dashed: true)
+                LegendSwatch(color: ArdvisTheme.CanvasColors.primary, label: "Source FFT (0–\(Int(signal.nyquistHz / 1000)) kHz)")
+                LegendSwatch(color: ArdvisTheme.CanvasColors.secondary, label: "Decoded FFT (coincident)", dashed: true)
                 Spacer()
                 Text(String(format: "ΔMag = %.6f dB", signal.maxSpectrumDeltaDB))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -463,43 +453,52 @@ private struct SpectrumProofCanvas: View {
     }
 }
 
-private struct FrameMapCanvas: View {
-    let frames: [FLACDecodedFrameInfo]
-    let totalSamples: Int
-    let channels: Int
-    let bps: Int
+private struct FrameMapCanvas: View, Equatable {
+    let bars: [FrameBarSample]
+    let frameCount: Int
 
     var body: some View {
         VStack(spacing: ArdvisSpacing.space4) {
-            Canvas { ctx, size in
-                guard totalSamples > 0, !frames.isEmpty else { return }
-                let maxBps = Double(max(8, bps))
+            Canvas(rendersAsynchronously: true) { ctx, size in
+                guard !bars.isEmpty else { return }
+                let usableH = size.height - 16
+                var constPath = Path()
+                var lpcPath = Path()
+                var fixedEvenPath = Path()
+                var fixedOddPath = Path()
 
-                for (idx, frame) in frames.enumerated() {
-                    let x0 = CGFloat(frame.startSample) / CGFloat(totalSamples) * size.width
-                    let x1 = CGFloat(frame.startSample + frame.blockSize) / CGFloat(totalSamples) * size.width
+                // Batch bars into 4 single draw calls instead of N separate ctx.fill calls!
+                for bar in bars {
+                    let x0 = bar.xStartNorm * size.width
+                    let x1 = bar.xEndNorm * size.width
                     let w = max(1.5, x1 - x0 - 1)
-                    let bitsPerSample = Double(frame.byteSize * 8) / Double(max(1, frame.blockSize * channels))
-                    let frac = min(1.0, max(0.02, bitsPerSample / maxBps))
-                    let barH = CGFloat(frac) * (size.height - 16)
+                    let barH = bar.heightNorm * usableH
                     let rect = CGRect(x: x0, y: size.height - barH, width: w, height: barH)
-
-                    let isConst = frame.subframeTypes.allSatisfy { $0 == "constant" }
-                    let isLPC = frame.subframeTypes.contains { $0.hasPrefix("lpc") }
-                    let color: Color = isConst
-                        ? Color.ardvis(\.positive)
-                        : (isLPC ? Color.ardvis(\.spectrumSecondary) : (idx % 2 == 0 ? Color.ardvis(\.spectrumPrimary) : Color.ardvis(\.spectrumHighlight)))
-                    ctx.fill(Path(roundedRect: rect, cornerRadius: min(3, w / 2)), with: .color(color.opacity(0.85)))
+                    let r = min(3, w * 0.5)
+                    switch bar.kind {
+                    case .constant:
+                        constPath.addRoundedRect(in: rect, cornerSize: CGSize(width: r, height: r))
+                    case .lpc:
+                        lpcPath.addRoundedRect(in: rect, cornerSize: CGSize(width: r, height: r))
+                    case .fixedEven:
+                        fixedEvenPath.addRoundedRect(in: rect, cornerSize: CGSize(width: r, height: r))
+                    case .fixedOdd:
+                        fixedOddPath.addRoundedRect(in: rect, cornerSize: CGSize(width: r, height: r))
+                    }
                 }
+                if !constPath.isEmpty { ctx.fill(constPath, with: .color(ArdvisTheme.CanvasColors.positiveBar)) }
+                if !lpcPath.isEmpty { ctx.fill(lpcPath, with: .color(ArdvisTheme.CanvasColors.secondaryBar)) }
+                if !fixedEvenPath.isEmpty { ctx.fill(fixedEvenPath, with: .color(ArdvisTheme.CanvasColors.primaryBar)) }
+                if !fixedOddPath.isEmpty { ctx.fill(fixedOddPath, with: .color(ArdvisTheme.CanvasColors.highlightBar)) }
             }
             .frame(height: 186)
 
             HStack(spacing: ArdvisSpacing.space6) {
-                LegendSwatch(color: Color.ardvis(\.spectrumSecondary), label: "LPC Subframe")
-                LegendSwatch(color: Color.ardvis(\.spectrumPrimary), label: "Fixed / Verbatim")
+                LegendSwatch(color: ArdvisTheme.CanvasColors.secondary, label: "LPC Subframe")
+                LegendSwatch(color: ArdvisTheme.CanvasColors.primary, label: "Fixed / Verbatim")
                 LegendSwatch(color: Color.ardvis(\.positive), label: "Constant (Silence)")
                 Spacer()
-                Text("\(frames.count) frames · height = bits/sample")
+                Text("\(frameCount) frames · height = bits/sample")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(Color.ardvis(\.secondaryText))
             }

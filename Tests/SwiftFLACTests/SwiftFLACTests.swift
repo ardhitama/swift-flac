@@ -70,6 +70,29 @@ import Testing
     #expect(RiceCoder.signedRawBits(minVal: Int32.min, maxVal: 0) == 32)
 }
 
+@Test func isolatedLeadingImpulseUsesShortLPCWarmup() {
+    let samples: [Int64] = [30_001] + Array(repeating: 0, count: 256)
+    func encode(order: Int) -> EncodedSubframe {
+        samples.withUnsafeBufferPointer {
+            SubframeEncoder.encodeOptimal(samples: $0, count: $0.count, bps: 16,
+                config: EncoderConfig(profile: .ultra, maxLPCOrder: order), sampleRate: 44_100)
+        }
+    }
+    let subframe = encode(order: 1)
+    #expect(subframe.totalBits < encode(order: 0).totalBits)
+    guard case .lpc(let predictor, let warmup, let residuals, _) = subframe.payload else {
+        Issue.record("Expected one warm-up sample followed by an all-zero residual partition")
+        return
+    }
+    #expect(predictor.coeffs == [0])
+    #expect(predictor.precision == 1)
+    #expect(warmup == [30_001])
+    #expect(residuals == [Int32](repeating: 0, count: 256))
+    var writer = BitWriter()
+    subframe.write(to: &writer)
+    #expect(writer.totalBits == subframe.totalBits)
+}
+
 @Test func roundTripViaReferenceFLAC() throws {
     let environment = ProcessInfo.processInfo.environment
     let reference = URL(fileURLWithPath: #filePath)
@@ -133,7 +156,11 @@ import Testing
     var extreme = [Int32](repeating: 0, count: 512)
     extreme[200] = Int32.min
     extreme[201] = 1
+    let impulse: [Int32] = [30_001] + Array(repeating: 0, count: 256)
     let cases: [(String, AudioBuffer, EncoderConfig)] = [
+        ("dual-mono-impulse", AudioBuffer(sampleRate: 44100, bitsPerSample: 16, channels: [impulse, impulse]),
+         EncoderConfig(profile: .ultra, fixedBlockSize: impulse.count)),
+        ("clipped-subset", clipped, EncoderConfig(profile: .ultra, subset: true)),
         ("clipped-24", clipped, EncoderConfig(profile: .max)),
         ("forbidden-residual", AudioBuffer(sampleRate: 44100, bitsPerSample: 32, channels: [extreme]),
          EncoderConfig(profile: .fast, maxLPCOrder: 0, fixedBlockSize: 512)),
@@ -169,6 +196,9 @@ import Testing
 
     for (name, audio, cfg) in cases {
         let (encoded, stats) = FLACEncoder.encode(audio: audio, config: cfg)
+        let native = try FLACDecoder.decode(data: encoded)
+        #expect(native.md5Verified)
+        #expect(native.audio.channels == audio.channels, "\(name): native PCM mismatch")
         if cfg.subset {
             #expect(stats.maxBlockSize <= (audio.sampleRate <= 48000 ? 4608 : 16384))
             #expect(stats.minBlockSize >= 192)
@@ -393,7 +423,11 @@ private func exhaustiveCost(_ samples: [Int32], warmup: Int, escape: Bool) -> In
 
 @Test func metalGPUEvaluatorIsBitExactWithCPU() {
     #if canImport(Metal)
-    guard let gpu = MetalQLPEvaluator.shared else { return }
+    guard HardwareCapabilities.current.hasMetal else { return }
+    guard let gpu = MetalQLPEvaluator.shared else {
+        Issue.record("Metal is available but the LPC and Rice kernels failed to load")
+        return
+    }
     var state: UInt32 = 42
     for n in [512, 1024, 2048, 3072, 4096] {
         var samples = [Int32](repeating: 0, count: n)
@@ -452,7 +486,51 @@ private func exhaustiveCost(_ samples: [Int32], warmup: Int, escape: Bool) -> In
             #expect(gpuEx?[0].valid == false)
         }
     }
+    // Exercise both halves of the SIMD-group reduction with 32-bit
+    // residuals. Sharp changes in scale force a partitioned Rice optimum.
+    let raw = BatchQLPCandidate(qlp: QuantizedLPC(order: 1, precision: 1, shift: 0, coeffs: [0]),
+                                headerBits: 50)
+    for width in [8, 16, 33, 2048] {
+        let samples: [Int32] = (0..<(width * 16)).map { i in
+            if (i / width).isMultiple(of: 2) { return 0 }
+            return i.isMultiple(of: 2) ? Int32.max : -Int32.max
+        }
+        let cpu = HardwareAccel.evaluateQLPBatch(samples: samples, candidates: [raw],
+            maxPartitionOrder: 15, allowEscape: true, mode: .cpu)
+        let metal = gpu.evaluateBatch(samples: samples, candidates: [raw],
+            maxPartitionOrder: 15, allowEscape: true)
+        #expect(metal == cpu)
+    }
     #endif
+}
+
+@Test(arguments: [4096, 16_384])
+func ultraKeepsTheSmallerFitAndVerifiesTheResult(blockSize: Int) throws {
+    let pcm: [Int32] = (0..<blockSize).map { i in
+        let phase = Double(i) * 0.087
+        return Int32(14000 * sin(phase) + 9000 * cos(phase * 1.73))
+    }
+    let audio = AudioBuffer(sampleRate: 44100, bitsPerSample: 16, channels: [pcm])
+    let config = EncoderConfig(profile: .ultra, fixedBlockSize: pcm.count, mlMode: .optimize)
+    func payloadBytes(_ finalFit: Bool, backend: AccelerationMode = .auto) -> Int {
+        var settings = config
+        settings.acceleration = backend
+        settings.refineFinalModels = finalFit
+        return pcm.map(Int64.init).withUnsafeBufferPointer {
+            let sub = SubframeEncoder.encodeOptimal(samples: $0, count: $0.count, bps: 16,
+                                                      config: settings, sampleRate: 44100)
+            return (sub.totalBits + 7) / 8
+        }
+    }
+    let encoded = FLACEncoder.encode(audio: audio, config: config)
+    // STREAMINFO with magic (42), fixed frame header (6) and footer (2).
+    #expect(encoded.data.count == 50 + min(payloadBytes(false), payloadBytes(true)))
+    if blockSize >= 16_384 {
+        #expect(encoded.data.count <= 50 + payloadBytes(false, backend: .cpu))
+    }
+    let decoded = try FLACDecoder.decode(data: encoded.data)
+    #expect(decoded.audio.channels == audio.channels)
+    #expect(decoded.md5Verified)
 }
 
 @Test func mlOptimizerAndAdvisorProduceValidImprovedModels() {

@@ -11,13 +11,27 @@ public enum OutputDestinationMode: String, CaseIterable, Identifiable, Sendable 
     public var id: String { rawValue }
 }
 
-public struct AudioSignalSnapshot: Sendable {
-    public let waveformMin: [Float]
-    public let waveformMax: [Float]
-    public let zoomOriginal: [Float]
-    public let zoomDecoded: [Float]
-    public let spectrumOriginalDB: [Float]
-    public let spectrumDecodedDB: [Float]
+/// Pre-computed normalized frame bar ready for zero-allocation Canvas drawing.
+public struct FrameBarSample: Sendable, Equatable {
+    public enum Kind: UInt8, Sendable, Equatable {
+        case constant = 0
+        case lpc = 1
+        case fixedEven = 2
+        case fixedOdd = 3
+    }
+
+    public let xStartNorm: CGFloat
+    public let xEndNorm: CGFloat
+    public let heightNorm: CGFloat
+    public let kind: Kind
+}
+
+public struct AudioSignalSnapshot: Sendable, Equatable {
+    public let zoomOriginal: [CGFloat]
+    public let zoomDecoded: [CGFloat]
+    public let spectrumOriginalNorm: [CGFloat]
+    public let spectrumDecodedNorm: [CGFloat]
+    public let frameBars: [FrameBarSample]
     public let maxSpectrumDeltaDB: Double
     public let nyquistHz: Double
 }
@@ -35,7 +49,7 @@ public struct EncodeJobReport: Sendable {
     public let elapsedSeconds: Double
     public let stats: EncodeStats
     public let streamInfo: FLACStreamInfo
-    public let decodedFrames: [FLACDecodedFrameInfo]
+    public let decodedFrameCount: Int
     public let verifiedBitExact: Bool
     public let maxSampleError: Int64
     public let md5Verified: Bool
@@ -45,41 +59,43 @@ public struct EncodeJobReport: Sendable {
     public let mlMode: MLOptimizationMode
     public let signal: AudioSignalSnapshot
 
-    public var durationSeconds: Double {
-        sampleRate > 0 ? Double(totalFrames) / Double(sampleRate) : 0
-    }
+    // Pre-formatted strings computed once off MainActor so SwiftUI bodies do zero formatting work.
+    public let compactSpecsText: String
+    public let outputSizeText: String
+    public let sizeTransitionText: String
+    public let deltaPercentText: String
+    public let sizeDetailText: String
+    public let framingValueText: String
+    public let framingDetailText: String
+    public let elapsedText: String
+    public let profileDetailText: String
+    public let formatFullText: String
+    public let spectralDeltaText: String
+    public let stereoSummaryText: String
 
-    public var compressionPercentOfPCM: Double {
-        pcmBytes > 0 ? Double(outputBytes) / Double(pcmBytes) * 100.0 : 0
-    }
-
-    /// Relative change against the source file size (especially meaningful for FLAC -> FLAC).
     public var deltaPercentVsSource: Double {
         sourceFileBytes > 0 ? (Double(outputBytes - sourceFileBytes) / Double(sourceFileBytes)) * 100.0 : 0
-    }
-
-    public var bytesSavedVsSource: Int {
-        sourceFileBytes - outputBytes
     }
 }
 
 public enum EncodeJobState: Sendable {
     case queued
-    case reading
     case encoding(startedAt: Date)
-    case verifying
     case completed(EncodeJobReport)
     case failed(String)
 
     public var isRunning: Bool {
-        switch self {
-        case .reading, .encoding, .verifying: return true
-        default: return false
-        }
+        if case .encoding = self { return true }
+        return false
     }
 
     public var isCompleted: Bool {
         if case .completed = self { return true }
+        return false
+    }
+
+    public var isFailed: Bool {
+        if case .failed = self { return true }
         return false
     }
 
@@ -89,37 +105,55 @@ public enum EncodeJobState: Sendable {
     }
 }
 
+private struct DiscoveredAudioFile: Sendable {
+    let url: URL
+    let fileBytes: Int
+}
+
 @MainActor
 @Observable
 public final class AudioJobItem: Identifiable {
     public let id = UUID()
     public let sourceURL: URL
+    public let fileName: String
     public let sourceExtension: String
+    public let isFlacSource: Bool
     public var sourceFormatLabel: String
     public var sourceFileBytes: Int
-    public var sampleRate: Int?
-    public var bitsPerSample: Int?
-    public var channelCount: Int?
     public var state: EncodeJobState = .queued
+    /// Updated in O(1) for only the 2 affected rows on selection change, avoiding O(N) list invalidation.
+    public var isSelected: Bool = false
 
-    public var fileName: String { sourceURL.lastPathComponent }
-    public var isFlacSource: Bool { sourceExtension.lowercased() == "flac" }
+    public var routeBadgeText: String {
+        isFlacSource ? "FLAC→FLAC" : "\(sourceFormatLabel)→FLAC"
+    }
 
-    public init(url: URL) {
+    public init(url: URL, fileBytes: Int) {
         self.sourceURL = url
+        self.fileName = url.lastPathComponent
         self.sourceExtension = url.pathExtension.lowercased()
+        self.isFlacSource = self.sourceExtension == "flac"
         self.sourceFormatLabel = url.pathExtension.isEmpty ? "AUDIO" : url.pathExtension.uppercased()
-        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-        self.sourceFileBytes = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        self.sourceFileBytes = fileBytes
     }
 }
 
 @MainActor
 @Observable
 public final class EncoderStore {
-    // Queue & Selection
+    // Queue & O(1) Selection
     public var items: [AudioJobItem] = []
-    public var selectedItemID: UUID? = nil
+    public private(set) var selectedItemID: UUID? = nil
+    public private(set) var selectedItem: AudioJobItem? = nil
+    public private(set) var hasItems: Bool = false
+
+    // O(1) Incremental Batch Telemetry (eliminates O(N) array scans in SwiftUI bodies)
+    public private(set) var totalCompletedCount: Int = 0
+    public private(set) var totalFailedCount: Int = 0
+    public private(set) var totalSourceBytesCompleted: Int = 0
+    public private(set) var totalOutputBytesCompleted: Int = 0
+    public private(set) var batchTotalTargetCount: Int = 0
+    public private(set) var batchProcessedCount: Int = 0
 
     // Encoder Configuration — defaults to MAXIMUM COMPRESSION (.ultra)
     public var profile: CompressionProfile = .ultra
@@ -143,24 +177,13 @@ public final class EncoderStore {
 
     private var batchTask: Task<Void, Never>? = nil
     private var audioPlayer: AVAudioPlayer? = nil
+    private var knownPaths: Set<String> = []
 
     public init() {}
 
-    public var selectedItem: AudioJobItem? {
-        guard let id = selectedItemID else { return items.first }
-        return items.first { $0.id == id }
-    }
-
-    public var totalCompletedCount: Int {
-        items.filter { $0.state.isCompleted }.count
-    }
-
-    public var totalSourceBytesCompleted: Int {
-        items.compactMap { $0.state.report?.sourceFileBytes }.reduce(0, +)
-    }
-
-    public var totalOutputBytesCompleted: Int {
-        items.compactMap { $0.state.report?.outputBytes }.reduce(0, +)
+    public var batchProgressFraction: Double {
+        guard batchTotalTargetCount > 0 else { return 0 }
+        return min(1.0, Double(batchProcessedCount) / Double(batchTotalTargetCount))
     }
 
     public var activeConfigSnapshot: EncoderConfig {
@@ -177,41 +200,55 @@ public final class EncoderStore {
         )
     }
 
+    public func select(_ id: UUID?) {
+        guard selectedItemID != id else { return }
+        selectedItem?.isSelected = false
+        selectedItemID = id
+        if let id, let target = items.first(where: { $0.id == id }) {
+            target.isSelected = true
+            selectedItem = target
+        } else {
+            selectedItem = nil
+        }
+    }
+
     public func addFiles(_ urls: [URL], autoEncode: Bool = false) {
-        let supportedExts: Set<String> = ["wav", "wave", "flac", "aiff", "aif", "aifc", "caf", "m4a", "alac"]
-        var resolved: [URL] = []
+        Task { @MainActor in
+            await addFilesAsync(urls, autoEncode: autoEncode)
+        }
+    }
 
-        for url in urls {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                if let enumerator = FileManager.default.enumerator(
-                    at: url,
-                    includingPropertiesForKeys: [.isRegularFileKey],
-                    options: [.skipsHiddenFiles]
-                ) {
-                    for case let child as URL in enumerator {
-                        if supportedExts.contains(child.pathExtension.lowercased()) {
-                            resolved.append(child)
-                        }
-                    }
-                }
-            } else if supportedExts.contains(url.pathExtension.lowercased()) {
-                resolved.append(url)
+    /// Discovers files & stats sizes off the MainActor, then inserts them in a single batched UI mutation.
+    public func addFilesAsync(_ urls: [URL], autoEncode: Bool = false) async {
+        let discovered = await Task.detached(priority: .userInitiated) {
+            Self.discoverAudioFiles(from: urls)
+        }.value
+
+        var newlyAdded: [AudioJobItem] = []
+        newlyAdded.reserveCapacity(discovered.count)
+        for entry in discovered {
+            let key = entry.url.standardizedFileURL.path
+            if knownPaths.insert(key).inserted {
+                newlyAdded.append(AudioJobItem(url: entry.url, fileBytes: entry.fileBytes))
             }
         }
+        guard !newlyAdded.isEmpty else { return }
 
-        for url in resolved {
-            if !items.contains(where: { $0.sourceURL.standardizedFileURL == url.standardizedFileURL }) {
-                let item = AudioJobItem(url: url)
-                items.append(item)
-                if selectedItemID == nil {
-                    selectedItemID = item.id
-                }
-            }
+        items.append(contentsOf: newlyAdded)
+        if !hasItems { hasItems = true }
+        if selectedItemID == nil, let first = items.first {
+            select(first.id)
         }
 
-        if autoEncode && !resolved.isEmpty && !isEncodingBatch {
+        if autoEncode && !isEncodingBatch {
             encodePending()
+        }
+    }
+
+    public func sortItemsBySizeAscending() {
+        items.sort { $0.sourceFileBytes < $1.sourceFileBytes }
+        if let first = items.first {
+            select(first.id)
         }
     }
 
@@ -219,23 +256,44 @@ public final class EncoderStore {
         if playingItemID == item.id {
             stopPlayback()
         }
+        knownPaths.remove(item.sourceURL.standardizedFileURL.path)
         items.removeAll { $0.id == item.id }
+        hasItems = !items.isEmpty
+        recomputeBatchTotals()
         if selectedItemID == item.id {
-            selectedItemID = items.first?.id
+            select(items.first?.id)
         }
     }
 
     public func clearCompleted() {
-        items.removeAll { $0.state.isCompleted }
-        if let sel = selectedItemID, !items.contains(where: { $0.id == sel }) {
-            selectedItemID = items.first?.id
+        for item in items where item.state.isCompleted {
+            knownPaths.remove(item.sourceURL.standardizedFileURL.path)
+            if playingItemID == item.id { stopPlayback() }
         }
+        items.removeAll { $0.state.isCompleted }
+        hasItems = !items.isEmpty
+        recomputeBatchTotals()
+        if let sel = selectedItemID, !items.contains(where: { $0.id == sel }) {
+            select(items.first?.id)
+        }
+    }
+
+    public func clearAll() {
+        cancelEncoding()
+        stopPlayback()
+        knownPaths.removeAll()
+        items.removeAll()
+        hasItems = false
+        select(nil)
+        recomputeBatchTotals()
     }
 
     public func cancelEncoding() {
         batchTask?.cancel()
         batchTask = nil
         isEncodingBatch = false
+        batchTotalTargetCount = 0
+        batchProcessedCount = 0
     }
 
     public func encodePending() {
@@ -251,21 +309,49 @@ public final class EncoderStore {
     }
 
     public func encodeAll() {
-        guard !isEncodingBatch else { return }
+        guard !isEncodingBatch, !items.isEmpty else { return }
         for item in items {
             item.state = .queued
         }
+        recomputeBatchTotals()
         runQueue(items)
     }
 
     public func encodeSingle(_ item: AudioJobItem) {
         guard !item.state.isRunning else { return }
         item.state = .queued
+        recomputeBatchTotals()
         runQueue([item])
+    }
+
+    private func recomputeBatchTotals() {
+        var done = 0
+        var failed = 0
+        var srcBytes = 0
+        var outBytes = 0
+        for item in items {
+            switch item.state {
+            case .completed(let r):
+                done += 1
+                srcBytes += r.sourceFileBytes
+                outBytes += r.outputBytes
+            case .failed:
+                failed += 1
+            default:
+                break
+            }
+        }
+        totalCompletedCount = done
+        totalFailedCount = failed
+        totalSourceBytesCompleted = srcBytes
+        totalOutputBytesCompleted = outBytes
     }
 
     private func runQueue(_ targets: [AudioJobItem]) {
         isEncodingBatch = true
+        batchTotalTargetCount = targets.count
+        batchProcessedCount = 0
+
         let config = activeConfigSnapshot
         let keepMeta = preserveMetadata
         let doVerify = verifyLossless
@@ -275,13 +361,14 @@ public final class EncoderStore {
         batchTask = Task {
             for item in targets {
                 if Task.isCancelled { break }
-                item.state = .reading
                 let srcURL = item.sourceURL
                 let outURL = Self.resolveOutputURL(for: srcURL, mode: mode, customDir: customDir)
 
+                // Single state transition into .encoding (avoids redundant back-to-back SwiftUI row update).
+                item.state = .encoding(startedAt: Date())
                 do {
-                    item.state = .encoding(startedAt: Date())
-                    let report = try await Task.detached(priority: .userInitiated) {
+                    // Use .utility QoS so heavy multi-core FLAC/Metal compression never starves the Main Thread or WindowServer.
+                    let report = try await Task.detached(priority: .utility) {
                         try Self.performEncodeAndVerify(
                             sourceURL: srcURL,
                             outputURL: outURL,
@@ -290,15 +377,19 @@ public final class EncoderStore {
                             verifyLossless: doVerify
                         )
                     }.value
+                    if Task.isCancelled { break }
                     item.sourceFormatLabel = report.sourceFormat.displayName
-                    item.sampleRate = report.sampleRate
-                    item.bitsPerSample = report.bitsPerSample
-                    item.channelCount = report.channelCount
                     item.sourceFileBytes = report.sourceFileBytes
                     item.state = .completed(report)
+                    totalCompletedCount += 1
+                    totalSourceBytesCompleted += report.sourceFileBytes
+                    totalOutputBytesCompleted += report.outputBytes
                 } catch {
+                    if Task.isCancelled { break }
                     item.state = .failed("Couldn’t encode \"\(item.fileName)\". \(error)")
+                    totalFailedCount += 1
                 }
+                batchProcessedCount += 1
             }
             isEncodingBatch = false
             batchTask = nil
@@ -336,80 +427,128 @@ public final class EncoderStore {
         playingItemID = nil
     }
 
-    // MARK: - Built-in Proof Wave & FLAC -> FLAC Generators
+    // MARK: - Background Proof Wave & Sample FLAC Generators (Zero Main-Thread Compute/I/O)
 
     public func generateAndQueueHarmonicWave(autoEncode: Bool = true) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftFLACStudioSamples")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let wavURL = dir.appendingPathComponent("harmonic_chord_24bit.wav")
-
-        let sr = 48_000
-        let bps = 24
-        let n = 48_000 // 1.0 s
-        let full = Double(1 << (bps - 1))
-        var l = [Int32](repeating: 0, count: n)
-        var r = [Int32](repeating: 0, count: n)
-        let overtones: [(Double, Double, Double)] = [
-            (1, 0.42, 0.0), (2, 0.22, 0.35), (3, 0.145, 0.9),
-            (4, 0.088, 1.4), (5, 0.062, 2.1), (7, 0.036, 0.55), (9, 0.022, 1.75),
-        ]
-        for i in 0..<n {
-            let t = Double(i) / Double(sr)
-            let env = min(1.0, t / 0.03) * min(1.0, (1.0 - t) / 0.04) * (0.86 + 0.14 * sin(2 * .pi * 2.5 * t))
-            var sL = 0.0, sR = 0.0
-            for (m, a, ph) in overtones {
-                let ang = 2.0 * .pi * 220.0 * m * t
-                sL += a * sin(ang + ph)
-                sR += a * sin(ang + ph + 0.12)
-            }
-            l[i] = Int32((env * sL * full * 0.82).rounded())
-            r[i] = Int32((env * sR * full * 0.82).rounded())
+        Task { @MainActor in
+            await generateAndQueueHarmonicWaveAsync(autoEncode: autoEncode)
         }
-        let audio = SwiftFLAC.AudioBuffer(sampleRate: sr, bitsPerSample: bps, channels: [l, r])
-        if writeSimpleWAV(audio, to: wavURL) {
-            addFiles([wavURL], autoEncode: autoEncode)
-            if let item = items.last { selectedItemID = item.id }
+    }
+
+    public func generateAndQueueHarmonicWaveAsync(autoEncode: Bool = true) async {
+        let wavURL = await Task.detached(priority: .utility) { () -> URL? in
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftFLACStudioSamples")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent("harmonic_chord_24bit.wav")
+
+            let sr = 48_000
+            let bps = 24
+            let n = 48_000
+            let full = Double(1 << (bps - 1))
+            var l = [Int32](repeating: 0, count: n)
+            var r = [Int32](repeating: 0, count: n)
+            let overtones: [(Double, Double, Double)] = [
+                (1, 0.42, 0.0), (2, 0.22, 0.35), (3, 0.145, 0.9),
+                (4, 0.088, 1.4), (5, 0.062, 2.1), (7, 0.036, 0.55), (9, 0.022, 1.75),
+            ]
+            for i in 0..<n {
+                let t = Double(i) / Double(sr)
+                let env = min(1.0, t / 0.03) * min(1.0, (1.0 - t) / 0.04) * (0.86 + 0.14 * sin(2 * .pi * 2.5 * t))
+                var sL = 0.0, sR = 0.0
+                for (m, a, ph) in overtones {
+                    let ang = 2.0 * .pi * 220.0 * m * t
+                    sL += a * sin(ang + ph)
+                    sR += a * sin(ang + ph + 0.12)
+                }
+                l[i] = Int32((env * sL * full * 0.82).rounded())
+                r[i] = Int32((env * sR * full * 0.82).rounded())
+            }
+            let audio = SwiftFLAC.AudioBuffer(sampleRate: sr, bitsPerSample: bps, channels: [l, r])
+            return Self.writeSimpleWAV(audio, to: url) ? url : nil
+        }.value
+
+        if let wavURL {
+            await addFilesAsync([wavURL], autoEncode: autoEncode)
+            if let added = items.last { select(added.id) }
         }
     }
 
     public func generateAndQueueSampleFlacToFlac(autoEncode: Bool = true) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftFLACStudioSamples")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let flacURL = dir.appendingPathComponent("chirp_source_fast.flac")
-
-        // Create a standard fixed-blocksize fast FLAC as a realistic source for FLAC -> FLAC re-compression.
-        let sr = 44_100
-        let n = 44_100
-        let full = 32_768.0
-        var l = [Int32](repeating: 0, count: n)
-        var r = [Int32](repeating: 0, count: n)
-        for i in 0..<n {
-            let t = Double(i) / Double(sr)
-            if i >= 26_000 && i < 31_000 {
-                l[i] = 0; r[i] = 0
-            } else {
-                let k = log(10_000.0 / 160.0) / 1.0
-                let ph = 2.0 * .pi * 160.0 * (exp(k * t) - 1.0) / k
-                let env = min(1.0, t / 0.02) * min(1.0, (1.0 - t) / 0.02)
-                l[i] = Int32((env * (0.68 * sin(ph) + 0.18 * sin(2.0 * .pi * 440.0 * t)) * full * 0.8).rounded())
-                r[i] = Int32((env * (0.66 * sin(ph + 0.25) + 0.18 * sin(2.0 * .pi * 660.0 * t)) * full * 0.8).rounded())
-            }
+        Task { @MainActor in
+            await generateAndQueueSampleFlacToFlacAsync(autoEncode: autoEncode)
         }
-        let audio = SwiftFLAC.AudioBuffer(sampleRate: sr, bitsPerSample: 16, channels: [l, r])
-        let (baselineFlac, _) = FLACEncoder.encode(
-            audio: audio,
-            config: EncoderConfig(profile: .fast, subset: true, fixedBlockSize: 4096)
-        )
-        do {
-            try baselineFlac.write(to: flacURL, options: .atomic)
-            addFiles([flacURL], autoEncode: autoEncode)
-            if let item = items.last { selectedItemID = item.id }
-        } catch {
+    }
+
+    public func generateAndQueueSampleFlacToFlacAsync(autoEncode: Bool = true) async {
+        let flacURL = await Task.detached(priority: .utility) { () -> URL? in
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftFLACStudioSamples")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent("chirp_source_fast.flac")
+
+            let sr = 44_100
+            let n = 44_100
+            let full = 32_768.0
+            var l = [Int32](repeating: 0, count: n)
+            var r = [Int32](repeating: 0, count: n)
+            for i in 0..<n {
+                let t = Double(i) / Double(sr)
+                if i >= 26_000 && i < 31_000 {
+                    l[i] = 0; r[i] = 0
+                } else {
+                    let k = log(10_000.0 / 160.0) / 1.0
+                    let ph = 2.0 * .pi * 160.0 * (exp(k * t) - 1.0) / k
+                    let env = min(1.0, t / 0.02) * min(1.0, (1.0 - t) / 0.02)
+                    l[i] = Int32((env * (0.68 * sin(ph) + 0.18 * sin(2.0 * .pi * 440.0 * t)) * full * 0.8).rounded())
+                    r[i] = Int32((env * (0.66 * sin(ph + 0.25) + 0.18 * sin(2.0 * .pi * 660.0 * t)) * full * 0.8).rounded())
+                }
+            }
+            let audio = SwiftFLAC.AudioBuffer(sampleRate: sr, bitsPerSample: 16, channels: [l, r])
+            let (baselineFlac, _) = FLACEncoder.encode(
+                audio: audio,
+                config: EncoderConfig(profile: .fast, subset: true, fixedBlockSize: 4096)
+            )
+            return (try? baselineFlac.write(to: url, options: .atomic)) != nil ? url : nil
+        }.value
+
+        if let flacURL {
+            await addFilesAsync([flacURL], autoEncode: autoEncode)
+            if let added = items.last { select(added.id) }
+        } else {
             statusMessage = "Couldn’t create sample FLAC file."
         }
     }
 
-    // MARK: - Background Worker Implementation
+    // MARK: - Background Worker Helpers
+
+    private nonisolated static func discoverAudioFiles(from urls: [URL]) -> [DiscoveredAudioFile] {
+        let supportedExts: Set<String> = ["wav", "wave", "flac", "aiff", "aif", "aifc", "caf", "m4a", "alac"]
+        var result: [DiscoveredAudioFile] = []
+        let fm = FileManager.default
+
+        func fileSize(_ url: URL) -> Int {
+            (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        }
+
+        for url in urls {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                if let enumerator = fm.enumerator(
+                    at: url,
+                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for case let child as URL in enumerator {
+                        if supportedExts.contains(child.pathExtension.lowercased()) {
+                            result.append(DiscoveredAudioFile(url: child, fileBytes: fileSize(child)))
+                        }
+                    }
+                }
+            } else if supportedExts.contains(url.pathExtension.lowercased()) {
+                result.append(DiscoveredAudioFile(url: url, fileBytes: fileSize(url)))
+            }
+        }
+        return result
+    }
 
     private nonisolated static func resolveOutputURL(
         for sourceURL: URL,
@@ -450,19 +589,46 @@ public final class EncoderStore {
         try encoded.write(to: outputURL, options: .atomic)
         let elapsed = Date().timeIntervalSince(start)
 
-        // Decode with pure-Swift RFC 9639 decoder for verification + per-frame/spectral proof.
+        // Single-pass decode + exact sample verification (avoids redundant array equality scan).
         let decoded = try FLACDecoder.decode(data: encoded, verifyMD5: verifyLossless)
         var maxErr: Int64 = 0
-        if verifyLossless {
+        let shapeMatched = decoded.audio.channelCount == audio.channelCount && decoded.audio.frameCount == audio.frameCount
+        if verifyLossless && shapeMatched {
             for ch in 0..<audio.channelCount {
+                let a = audio.channels[ch]
+                let b = decoded.audio.channels[ch]
                 for i in 0..<audio.frameCount {
-                    let e = abs(Int64(decoded.audio.channels[ch][i]) - Int64(audio.channels[ch][i]))
-                    if e > maxErr { maxErr = e }
+                    let diff = Int64(b[i]) - Int64(a[i])
+                    let mag = diff < 0 ? -diff : diff
+                    if mag > maxErr { maxErr = mag }
                 }
             }
         }
-        let verified = verifyLossless ? (maxErr == 0 && decoded.md5Verified && decoded.audio.channels == audio.channels) : decoded.md5Verified
-        let snapshot = buildSignalSnapshot(original: audio, decoded: decoded.audio)
+        let verified = verifyLossless ? (shapeMatched && maxErr == 0 && decoded.md5Verified) : decoded.md5Verified
+        let snapshot = buildSignalSnapshot(original: audio, decoded: decoded.audio, frames: decoded.frames)
+
+        // Pre-format UI strings once off MainActor.
+        let khz = (audio.sampleRate % 1000 == 0)
+            ? "\(audio.sampleRate / 1000)k"
+            : String(format: "%.1fk", Double(audio.sampleRate) / 1000.0)
+        let compactSpecs = "\(khz) · \(audio.bitsPerSample)b · \(audio.channelCount)ch"
+        let outStr = ByteFormat.format(stats.outputBytes)
+        let srcStr = ByteFormat.format(loaded.sourceFileSize)
+        let deltaPct = loaded.sourceFileSize > 0
+            ? (Double(stats.outputBytes - loaded.sourceFileSize) / Double(loaded.sourceFileSize)) * 100.0
+            : 0.0
+        let pcmPct = stats.inputBytes > 0 ? Double(stats.outputBytes) / Double(stats.inputBytes) * 100.0 : 0.0
+        let sizeDetail = loaded.sourceFormat == .flac
+            ? String(format: "%+.1f%% vs FLAC", deltaPct)
+            : String(format: "%.1f%% of PCM", pcmPct)
+        let frameWord = stats.frameCount == 1 ? "Frame" : "Frames"
+        let blockDetail = stats.minBlockSize == stats.maxBlockSize
+            ? "\(stats.minBlockSize) · \(stats.usedVariableBlockSize ? "Var" : "Fixed")"
+            : "\(stats.minBlockSize)–\(stats.maxBlockSize) · Var"
+        let assigns = stats.channelAssignmentCounts
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "  ")
 
         return EncodeJobReport(
             outputURL: outputURL,
@@ -477,7 +643,7 @@ public final class EncoderStore {
             elapsedSeconds: elapsed,
             stats: stats,
             streamInfo: decoded.streamInfo,
-            decodedFrames: decoded.frames,
+            decodedFrameCount: decoded.frames.count,
             verifiedBitExact: verified,
             maxSampleError: maxErr,
             md5Verified: decoded.md5Verified,
@@ -485,49 +651,47 @@ public final class EncoderStore {
             subset: config.subset,
             acceleration: config.acceleration,
             mlMode: config.mlMode,
-            signal: snapshot
+            signal: snapshot,
+            compactSpecsText: compactSpecs,
+            outputSizeText: outStr,
+            sizeTransitionText: "\(srcStr) → \(outStr)",
+            deltaPercentText: String(format: "%+.1f%%", deltaPct),
+            sizeDetailText: sizeDetail,
+            framingValueText: "\(stats.frameCount) \(frameWord)",
+            framingDetailText: blockDetail,
+            elapsedText: String(format: "%.2fs", elapsed),
+            profileDetailText: "\(config.profile.rawValue.capitalized)\(config.subset ? " · Subset" : " · \(config.acceleration.rawValue)")",
+            formatFullText: "\(audio.sampleRate) Hz · \(audio.bitsPerSample)-bit · \(audio.channelCount) ch · \(audio.frameCount) samples",
+            spectralDeltaText: String(format: "%.6f dB (0 Hz – %.1f kHz)", snapshot.maxSpectrumDeltaDB, snapshot.nyquistHz / 1000.0),
+            stereoSummaryText: assigns
         )
     }
 
-    private nonisolated static func buildSignalSnapshot(original: SwiftFLAC.AudioBuffer, decoded: SwiftFLAC.AudioBuffer) -> AudioSignalSnapshot {
+    private nonisolated static func buildSignalSnapshot(
+        original: SwiftFLAC.AudioBuffer,
+        decoded: SwiftFLAC.AudioBuffer,
+        frames: [FLACDecodedFrameInfo]
+    ) -> AudioSignalSnapshot {
         let n = original.frameCount
         guard n > 0 else {
             return AudioSignalSnapshot(
-                waveformMin: [], waveformMax: [], zoomOriginal: [], zoomDecoded: [],
-                spectrumOriginalDB: [], spectrumDecodedDB: [], maxSpectrumDeltaDB: 0,
-                nyquistHz: Double(original.sampleRate) / 2.0
+                zoomOriginal: [], zoomDecoded: [], spectrumOriginalNorm: [], spectrumDecodedNorm: [],
+                frameBars: [], maxSpectrumDeltaDB: 0, nyquistHz: Double(original.sampleRate) / 2.0
             )
         }
         let fullScale = Double(1 << (original.bitsPerSample - 1))
+        let invFull = 1.0 / fullScale
         let ch0 = original.channels[0]
         let dec0 = decoded.channels[0]
 
-        // 240-bucket overview envelope
-        let buckets = min(240, n)
-        var wMin = [Float](repeating: 0, count: buckets)
-        var wMax = [Float](repeating: 0, count: buckets)
-        for b in 0..<buckets {
-            let i0 = b * n / buckets
-            let i1 = max(i0 + 1, (b + 1) * n / buckets)
-            var lo: Int32 = Int32.max
-            var hi: Int32 = Int32.min
-            for i in i0..<min(n, i1) {
-                let s = dec0[i]
-                if s < lo { lo = s }
-                if s > hi { hi = s }
-            }
-            wMin[b] = Float(Double(lo) / fullScale)
-            wMax[b] = Float(Double(hi) / fullScale)
-        }
-
-        // 768-sample zoom (~16 ms at 48 kHz = ~3.5 harmonic cycles)
-        let zoomLen = min(768, n)
+        // 512-sample zoom (~11–16 ms harmonic cycles) pre-normalized to CGFloat [-1, 1]
+        let zoomLen = min(640, n)
         let zoomStart = min(max(0, n / 4), max(0, n - zoomLen))
-        var zOrig = [Float](repeating: 0, count: zoomLen)
-        var zDec = [Float](repeating: 0, count: zoomLen)
+        var zOrig = [CGFloat](repeating: 0, count: zoomLen)
+        var zDec = [CGFloat](repeating: 0, count: zoomLen)
         for i in 0..<zoomLen {
-            zOrig[i] = Float(Double(ch0[zoomStart + i]) / fullScale)
-            zDec[i] = Float(Double(dec0[zoomStart + i]) / fullScale)
+            zOrig[i] = CGFloat(Double(ch0[zoomStart + i]) * invFull)
+            zDec[i] = CGFloat(Double(dec0[zoomStart + i]) * invFull)
         }
 
         // Real Hann-windowed FFT via Accelerate vDSP (power-of-two size up to 8192)
@@ -537,17 +701,17 @@ public final class EncoderStore {
         let specOrig = computeSpectrumDB(samples: ch0, offset: fftOffset, count: fftSize, fullScale: fullScale)
         let specDec = computeSpectrumDB(samples: dec0, offset: fftOffset, count: fftSize, fullScale: fullScale)
 
-        let outBins = min(180, specOrig.count)
-        var bOrig = [Float](repeating: -140, count: outBins)
-        var bDec = [Float](repeating: -140, count: outBins)
+        let outBins = min(160, specOrig.count)
+        var bOrig = [CGFloat](repeating: 0, count: outBins)
+        var bDec = [CGFloat](repeating: 0, count: outBins)
         var maxDelta = 0.0
         let specCount = specOrig.count
         for b in 0..<outBins {
             let k0 = (b * specCount) / outBins
             let nextK = ((b + 1) * specCount) / outBins
             let k1 = max(k0 + 1, nextK)
-            var mO = -160.0
-            var mD = -160.0
+            var mO = -144.0
+            var mD = -144.0
             let upper = min(specCount, k1)
             for k in k0..<upper {
                 let vO = specOrig[k]
@@ -557,17 +721,39 @@ public final class EncoderStore {
                 let diff = abs(vD - vO)
                 if diff > maxDelta { maxDelta = diff }
             }
-            bOrig[b] = Float(mO)
-            bDec[b] = Float(mD)
+            // Pre-normalize to [0, 1] over [-144 dB, 0 dB] so Canvas draw does zero clamping/division.
+            bOrig[b] = CGFloat(min(1.0, max(0.0, (mO + 144.0) / 144.0)))
+            bDec[b] = CGFloat(min(1.0, max(0.0, (mD + 144.0) / 144.0)))
+        }
+
+        // Pre-compute normalized frame bars once on background worker (zero string prefix checks on MainActor!).
+        let maxBps = Double(max(8, original.bitsPerSample))
+        let chCount = max(1, original.channelCount)
+        let invN = 1.0 / Double(n)
+        var bars: [FrameBarSample] = []
+        bars.reserveCapacity(frames.count)
+        for (idx, frame) in frames.enumerated() {
+            let x0 = CGFloat(Double(frame.startSample) * invN)
+            let x1 = CGFloat(Double(frame.startSample + frame.blockSize) * invN)
+            let bps = Double(frame.byteSize * 8) / Double(max(1, frame.blockSize * chCount))
+            let hNorm = CGFloat(min(1.0, max(0.02, bps / maxBps)))
+            let kind: FrameBarSample.Kind
+            if frame.subframeTypes.allSatisfy({ $0 == "constant" }) {
+                kind = .constant
+            } else if frame.subframeTypes.contains(where: { $0.hasPrefix("lpc") }) {
+                kind = .lpc
+            } else {
+                kind = (idx & 1 == 0) ? .fixedEven : .fixedOdd
+            }
+            bars.append(FrameBarSample(xStartNorm: x0, xEndNorm: x1, heightNorm: hNorm, kind: kind))
         }
 
         return AudioSignalSnapshot(
-            waveformMin: wMin,
-            waveformMax: wMax,
             zoomOriginal: zOrig,
             zoomDecoded: zDec,
-            spectrumOriginalDB: bOrig,
-            spectrumDecodedDB: bDec,
+            spectrumOriginalNorm: bOrig,
+            spectrumDecodedNorm: bDec,
+            frameBars: bars,
             maxSpectrumDeltaDB: maxDelta,
             nyquistHz: Double(original.sampleRate) / 2.0
         )
@@ -616,7 +802,7 @@ public final class EncoderStore {
         return out
     }
 
-    private func writeSimpleWAV(_ audio: SwiftFLAC.AudioBuffer, to url: URL) -> Bool {
+    private nonisolated static func writeSimpleWAV(_ audio: SwiftFLAC.AudioBuffer, to url: URL) -> Bool {
         let ch = audio.channelCount
         let n = audio.frameCount
         let bps = audio.bitsPerSample

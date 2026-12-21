@@ -214,6 +214,12 @@ do {
         if !assignSummary.isEmpty {
             FileHandle.standardError.write(Data("  channels: \(assignSummary)\n".utf8))
         }
+        #if canImport(Metal)
+        if HardwareAccel.usesMetal(accelMode) {
+            let dispatches = MetalQLPEvaluator.shared?.dispatchCount ?? 0
+            FileHandle.standardError.write(Data("  Metal batches: \(dispatches)\n".utf8))
+        }
+        #endif
         let verifyLabel = verifyOutput ? " verified=bit-exact" : ""
         FileHandle.standardError.write(Data("  backend: profile=\(profile.rawValue) accel=\(accelMode.rawValue) ml=\(mlMode.rawValue)\(verifyLabel) hw=[\(HardwareCapabilities.current)]\n".utf8))
     }

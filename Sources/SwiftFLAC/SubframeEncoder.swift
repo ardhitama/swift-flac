@@ -20,6 +20,9 @@ public struct EncoderConfig: Sendable {
     public var mlMode: MLOptimizationMode
     public var mlAdvisor: (any MLAdvisor)?
 
+    // Enabled internally for a second fit on the winning ultra frames.
+    var refineFinalModels = false
+
     public init(
         profile: CompressionProfile = .ultra,
         subset: Bool = false,
@@ -207,7 +210,7 @@ public enum SubframeEncoder {
         case .max: mode = .max
         case .ultra: mode = .ultra
         }
-        return encode(
+        let result = encode(
             samples: samples,
             count: n,
             bps: bps,
@@ -215,6 +218,17 @@ public enum SubframeEncoder {
             sampleRate: sampleRate,
             mode: mode
         )
+        // On long blocks, accumulation order can change a close model
+        // ranking. A wider beam can also displace an earlier refinement
+        // seed. Preserve the standard scalar fit as an independent option
+        // while scoring its quantized predictors on the selected backend.
+        guard config.refineFinalModels, n >= 16_384, HardwareAccel.usesAccelerate(config.acceleration)
+        else { return result }
+        var standard = config
+        standard.refineFinalModels = false
+        let alternate = encode(samples: samples, count: n, bps: bps, config: standard,
+                               sampleRate: sampleRate, mode: mode, scalarFit: true)
+        return alternate.totalBits < result.totalBits ? alternate : result
     }
 
     private enum SearchMode {
@@ -224,14 +238,25 @@ public enum SubframeEncoder {
         case ultra
     }
 
+    // The same finite difference can be represented by an LPC with extra
+    // zero coefficients. A larger warm-up then bypasses initial outliers.
+    private static let fixedTaps: [[Int32]] = [
+        [], [1], [2, -1], [3, -3, 1], [4, -6, 4, -1]
+    ]
+
     private static func encode(
         samples rawSamples: UnsafeBufferPointer<Int64>,
         count n: Int,
         bps: Int,
         config: EncoderConfig,
         sampleRate: Int,
-        mode: SearchMode
+        mode: SearchMode,
+        scalarFit: Bool = false
     ) -> EncodedSubframe {
+        // Different summation orders can move a continuous model across
+        // a rounding boundary. Fit the finalists again with scalar sums,
+        // still using the selected GPU/CPU backend for exact bit scoring.
+        let fittingMode: AccelerationMode = scalarFit || config.refineFinalModels ? .cpu : config.acceleration
         // 1. Strip wasted trailing zero bits.
         let wasted = detectWastedBits(samples: rawSamples, count: n, bps: bps)
         let subBPS = bps - wasted
@@ -309,6 +334,38 @@ public enum SubframeEncoder {
                     payload: .fixed(order: order, warmup: warmup, residuals: rCopy, encoding: enc)
                 )
             }
+
+            // Extending the warm-up leaves all subsequent predictions
+            // unchanged. Price only the suffix, including its new partition
+            // boundaries, then copy samples just for a winning alternative.
+            if config.profile == .max || config.profile == .ultra {
+                let limit = min(config.effectiveMaxLPCOrder(sampleRate: sampleRate), n - 1)
+                let last = mode == .ultra ? limit : min(limit, order + 8)
+                guard last > order else { continue }
+                let precision = [1, 2, 3, 3, 4][order]
+                for extended in (order + 1)...last {
+                    let header = baseHeaderBits + 9 + extended * (subBPS + precision)
+                    if header + 10 >= best.totalBits { break }
+                    let drop = extended - order
+                    // Skip unremarkable residuals. Large initial errors or a
+                    // transition to exact prediction justify extra warm-up PCM.
+                    let before = RiceCoder.zigzag(residualsBuf[drop - 1])
+                    let after = RiceCoder.zigzag(residualsBuf[drop])
+                    guard before >= 32, before >> 3 > after else { continue }
+                    let candidate = residualsBuf.withUnsafeBufferPointer { buffer in
+                        RiceCoder.optimize(residuals: UnsafeBufferPointer(rebasing: buffer[drop..<rCount]),
+                            blocksize: n, predictorOrder: extended, maxPartitionOrder: maxPOrder,
+                            allowEscape: allowEscape)
+                    }
+                    let total = header + candidate.totalBits
+                    guard total < best.totalBits else { continue }
+                    let taps = fixedTaps[order] + [Int32](repeating: 0, count: drop)
+                    let qlp = QuantizedLPC(order: extended, precision: precision, shift: 0, coeffs: taps)
+                    best = EncodedSubframe(wastedBits: wasted, subframeBPS: subBPS, totalBits: total,
+                        payload: .lpc(qlp: qlp, warmup: Array(wide.prefix(extended)),
+                                      residuals: Array(residualsBuf[drop..<rCount]), encoding: candidate))
+                }
+            }
         }
 
         // 5. Evaluate LPC predictors (orders 1...maxLPC).
@@ -383,7 +440,7 @@ public enum SubframeEncoder {
                 // Verify quickly with order-1..2 covariance before skipping deep search on white noise.
                 if fitsInt32 && n >= 16 {
                     let quickFit = i32.withUnsafeBufferPointer {
-                        LPCSolver.covarianceFit(samples: $0, count: n, maxOrder: min(4, maxLPC), accelMode: config.acceleration)
+                        LPCSolver.covarianceFit(samples: $0, count: n, maxOrder: min(4, maxLPC), accelMode: fittingMode)
                     }
                     for model in quickFit.coeffsByOrder {
                         guard let rawQ = LPCSolver.quantize(coeffs: model, precision: 8) else { continue }
@@ -482,7 +539,7 @@ public enum SubframeEncoder {
             tryBurg = true
             tryCovariance = true
             irlsIterations = 7
-            irlsTopK = 3
+            irlsTopK = config.refineFinalModels ? 5 : 3
             coordDescentPasses = 4
             coordDescentTopK = 3
         }
@@ -544,7 +601,7 @@ public enum SubframeEncoder {
                         maxLag: maxLPC,
                         windowedScratch: &windowed,
                         into: &autoc,
-                        mode: config.acceleration
+                        mode: fittingMode
                     )
                 }
                 guard autoc[0] > 0 else { continue }
@@ -568,7 +625,7 @@ public enum SubframeEncoder {
         var covarianceRHSB = [Double]()
         if tryCovariance && fitsInt32 {
             let fit = i32.withUnsafeBufferPointer {
-                LPCSolver.covarianceFit(samples: $0, count: n, maxOrder: maxLPC, accelMode: config.acceleration)
+                LPCSolver.covarianceFit(samples: $0, count: n, maxOrder: maxLPC, accelMode: fittingMode)
             }
             covarianceFactor = fit.factor
             covarianceModels = fit.coeffsByOrder
@@ -855,7 +912,7 @@ public enum SubframeEncoder {
                         initialCoeffs: seed.floatCoeffs,
                         iterations: irlsIterations,
                         partitionOrder: seed.partitionOrder,
-                        accelMode: config.acceleration
+                        accelMode: fittingMode
                     )
                     if let wf = irlsOut.weightedFactor {
                         fisherFactorByOrder[order] = wf
@@ -872,7 +929,8 @@ public enum SubframeEncoder {
                             maxPartitionOrder: maxPOrder,
                             allowEscape: allowEscape,
                             steps: advice.gradientSteps,
-                            accelMode: config.acceleration
+                            accelMode: fittingMode,
+                            trackRiceCost: config.refineFinalModels
                         )
                         allRefined.append(contentsOf: gradOut.models)
                         if let ff = gradOut.fisherFactor {
@@ -922,8 +980,8 @@ public enum SubframeEncoder {
         // 6b. Multi-beam lattice quantization in BOTH L2 covariance metric AND Rice-Fisher metric,
         //     plus expanded zero-shift / low-shift exact integer search!
         if (mode == .max || mode == .ultra) && !covarianceFactor.isEmpty && n >= 64 && fitsInt32 {
-            let width = mode == .ultra ? 24 : 10
-            let beamTopK = mode == .ultra ? 6 : 3
+            let width = config.refineFinalModels ? 48 : (mode == .ultra ? 24 : 10)
+            let beamTopK = config.refineFinalModels ? 12 : (mode == .ultra ? 6 : 3)
             let seeds = rankedModels().prefix(mode == .ultra ? 4 : 3)
             var latticeBatch: [(qlp: QuantizedLPC, floatCoeffs: [Double])] = []
 
@@ -942,6 +1000,7 @@ public enum SubframeEncoder {
                             shifts.append(lowSh)
                         }
                     }
+                    if config.refineFinalModels { shifts = Array(0...full.shift) }
                     for shift in shifts {
                         let qList = LPCSolver.roundWithCovarianceTopK(
                             coeffs: model,
@@ -966,6 +1025,7 @@ public enum SubframeEncoder {
                                 fShifts.append(lowSh)
                             }
                         }
+                        if config.refineFinalModels { fShifts = Array(0...full.shift) }
                         for shift in fShifts {
                             let qList = LPCSolver.roundWithCovarianceTopK(
                                 coeffs: model,
@@ -995,7 +1055,7 @@ public enum SubframeEncoder {
                 }
                 for ord in lowShiftOrders {
                     let model = covarianceModels[ord - 1]
-                    let zShifts: [Int] = (mode == .ultra)
+                    let zShifts: [Int] = config.refineFinalModels ? [0, 1, 2, 3, 4, 5] : (mode == .ultra)
                         ? (ord <= 24 ? [0, 1, 2, 3] : [0, 1, 2])
                         : [0, 1]
                     for sh in zShifts {
@@ -1003,8 +1063,8 @@ public enum SubframeEncoder {
                             coeffs: model,
                             shift: sh,
                             factor: covarianceFactor,
-                            beamWidth: (mode == .ultra && ord <= 24) ? 12 : 8,
-                            topK: (mode == .ultra) ? 2 : 1
+                            beamWidth: config.refineFinalModels ? 32 : ((mode == .ultra && ord <= 24) ? 12 : 8),
+                            topK: config.refineFinalModels ? 8 : ((mode == .ultra) ? 2 : 1)
                         )
                         for qlp in qList where evaluated.insert(qlp).inserted {
                             latticeBatch.append((qlp, model))
@@ -1013,7 +1073,20 @@ public enum SubframeEncoder {
                 }
             }
 
-            evaluateQLPCandidateBatch(latticeBatch)
+            // Low-shift fits often end in a long run of zero taps. Also
+            // score the shortest equivalent predictor, paying for fewer
+            // coefficients and warm-up samples. Its residuals must be
+            // recomputed because the first partition starts earlier.
+            var shorter: [(qlp: QuantizedLPC, floatCoeffs: [Double])] = []
+            for (qlp, model) in latticeBatch where qlp.coeffs.last == 0 {
+                guard let last = qlp.coeffs.lastIndex(where: { $0 != 0 }) else { continue }
+                let reduced = QuantizedLPC(order: last + 1, precision: qlp.precision, shift: qlp.shift,
+                                           coeffs: Array(qlp.coeffs.prefix(last + 1)))
+                if evaluated.insert(reduced).inserted {
+                    shorter.append((reduced, Array(model.prefix(last + 1))))
+                }
+            }
+            evaluateQLPCandidateBatch(latticeBatch + shorter)
         }
 
         // 7. Joint header+residual multi-step, pairwise (opposite & same sign), triple, clamp & half-LSB

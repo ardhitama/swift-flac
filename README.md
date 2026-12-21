@@ -2,9 +2,7 @@
 
 **A strictly lossless RFC 9639 FLAC encoder, decoder, and native macOS SwiftUI app written in Swift — with Apple Silicon hardware acceleration (Accelerate/AMX, NEON SIMD, Metal GPU) and differentiable Rice-entropy optimization.**
 
-> Honestly, we just wanted to see how close a clean, readable Swift implementation could get to twenty-five years of hand-tuned C in reference `libFLAC`. We weren't *trying* to out-compress it by twenty percent — that part just sort of happened somewhere between Cholesky-whitened Adam, Metal GPU residual scoring, and optimal variable-blocksize dynamic programming.
->
-> Even our Core Audio–compliant `--subset` mode accidentally came out **28 KB smaller than reference `flac --lax`** across the benchmark suite. Naturally, we didn't believe ourselves either, so every single output is bit-for-bit verified by `libFLAC 1.5.0`, `FFmpeg 9.0`, Apple Core Audio (`afconvert`), and our own pure-Swift RFC 9639 decoder. Zero sample error. Identical MD5s.
+The default `ultra` profile spends extra encoding time on smaller files. It fits predictors using the built-in ML optimizer and scores large candidate batches on Metal when available. Every candidate uses standard FLAC predictors, so playback needs no model or GPU. Use `--subset` for compatibility with Apple Core Audio and players that restrict block sizes.
 
 ---
 
@@ -37,52 +35,65 @@ Real audio isn't polite enough to stay stationary. This composite wave transitio
 
 ---
 
-## Compression Benchmark & Live FLAC → FLAC Re-Compression
+## Compression benchmark
 
-Tested across 22 matching WAV inputs (`6,208,744` bytes of integer PCM, including 14 real macOS system sounds from `/System/Library/Sounds`) on Apple M4 Pro:
+The same 22 WAV files contain 6,208,744 bytes of integer PCM. They include eight synthetic signals and 14 macOS system sounds. On an Apple M4 Pro, the default ML and automatic hardware settings produced the following results.
 
-- **Default `ultra`:** **`1,010,609 B`** — **`-20.59%` smaller than `flac -8`** (`1,272,582 B`) and **`-9.74%` smaller than `flac --lax`** (`1,119,668 B`)
-- **Streamable `ultra --subset`:** **`1,091,383 B`** — **Core Audio verified** on every file, yet still **`28,285 B` smaller than non-subset `flac --lax`**
-- **FLAC → FLAC:** Feed existing `flac -8` archives straight into `swift-flac` to reclaim up to **29%–77% additional space** with identical `STREAMINFO` MD5s and zero PCM loss
+| Profile | Previous (`3ceab56`) | Current | Bytes saved |
+| --- | ---: | ---: | ---: |
+| `ultra` | 1,010,609 | **1,009,056** | 1,553 |
+| `ultra --subset` | 1,091,383 | **1,085,673** | 5,710 |
 
-![Archival Compression & FLAC-to-FLAC Benchmark](assets/proof_benchmark.png)
+The default profile used **20.71% fewer bytes** than `flac -8` and **9.88% fewer** than the exhaustive reference run. Savings depend on the audio.
 
-| Input | `flac -8` | `flac --lax` | `swift-flac ultra --subset` | `swift-flac ultra` (default) | vs `flac -8` |
+| Input | `flac -8` | `flac --lax` | `ultra --subset` | `ultra` | vs `flac -8` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `harmonics_stereo` | 78,466 | 50,345 | 49,197 | **44,599** | -43.2% |
-| `multitone_12` | 88,503 | 77,577 | 87,157 | **68,951** | -22.1% |
-| `chirp_sweep` | 85,107 | 67,498 | 57,646 | **53,566** | -37.1% |
-| `silence_bursts` | 6,851 | 6,673 | 2,188 | **1,530** | -77.7% |
-| `pink_stereo` | 289,345 | 289,207 | 286,611 | **286,067** | -1.1% |
-| `plucked_chords` | 89,549 | 82,204 | 81,491 | **77,146** | -13.9% |
-| `wasted_24bit` | 208,061 | 145,149 | 141,985 | **111,472** | -46.4% |
-| `white_noise` | 88,415 | 88,415 | 88,334 | **88,253** | -0.2% |
-| 14 macOS sounds | 338,285 | 312,600 | 296,774 | **279,025** | -17.5% |
-| **Total (22 files)** | **1,272,582** | **1,119,668** | **1,091,383** | **1,010,609** | **-20.59%** |
+| `harmonics_stereo` | 78,466 | 50,345 | 49,171 | **44,594** | -43.17% |
+| `multitone_12` | 88,503 | 77,577 | 87,135 | **68,949** | -22.09% |
+| `chirp_sweep` | 85,107 | 67,498 | 57,314 | **53,115** | -37.59% |
+| `silence_bursts` | 6,851 | 6,673 | 2,160 | **1,530** | -77.67% |
+| `pink_stereo` | 289,345 | 289,207 | 286,557 | **286,062** | -1.13% |
+| `plucked_chords` | 89,549 | 82,204 | 81,482 | **77,133** | -13.87% |
+| `wasted_24bit` | 208,061 | 145,149 | 136,895 | **110,645** | -46.82% |
+| `white_noise` | 88,415 | 88,415 | 88,334 | **88,253** | -0.18% |
+| 14 macOS sounds | 338,285 | 312,600 | 296,625 | **278,775** | -17.59% |
+| **Total** | 1,272,582 | 1,119,668 | 1,085,673 | **1,009,056** | -20.71% |
 
-Reference sizes use `flac` (`59fa340`) with `-8 --no-padding` and `-8 -e -p -l 32 -r 15 --lax --no-padding`. All 44 archival outputs passed `flac -t` and bit-exact PCM equality with `flac -d` and `FFmpeg 9.0`; all 44 `--subset` outputs also passed Apple Core Audio (`afconvert`).
+Reference sizes use `flac` (`59fa340`) with `-8 --no-padding` and `-8 -e -p -l 32 -r 15 --lax --no-padding`. Each of the 44 Swift outputs passed native verification and `flac -t`. Decoding with `flac -d` and FFmpeg 9.0 reproduced every PCM sample. All 22 subset streams also passed Core Audio (`afconvert`).
+
+The [earlier benchmark chart](assets/proof_benchmark.png) records the previous encoder and includes examples of FLAC-to-FLAC recompression.
 
 ---
 
-## Native macOS SwiftUI App
+## Native macOS SwiftUI Batch Converter App
 
-We didn't stop at a command-line binary. **`SwiftFLACApp`** is a native macOS SwiftUI encoder and live lossless verifier designed around Cleven's **Ardvis Dark** and Apple's native **Liquid Glass** design language: flat tonal dark surfaces, zero visual clutter, neutral monochrome chrome, 120Hz SwiftUI Canvas proof visualizations, and highest-compression **Ultra** defaults out of the box.
+**`SwiftFLAC`** (`com.ardhitama.swift-flac`) is a native macOS SwiftUI **batch converter to FLAC** and live lossless verifier designed around Cleven's **Ardvis Dark** and Apple's native **Liquid Glass** design language: flat tonal dark surfaces, neutral monochrome chrome, 120Hz async GPU-backed Canvas proof visualizations, and highest-compression **Ultra** defaults out of the box.
 
-- **Drag & drop** WAV, **FLAC (FLAC → FLAC)**, AIFF, CAF, or ALAC/M4A files and folders
+- **Batch drag & drop** WAV, **FLAC (FLAC → FLAC)**, AIFF, CAF, or ALAC/M4A files and entire album folders with off-main-thread file discovery and a live batch progress banner
 - **Automatic bit-exact verification** after every encode (`FLACDecoder` CRC-8, CRC-16, STREAMINFO MD5, and `0 LSB` sample diff)
 - **Live interactive proof views:** Waveform overlay + zero-error residual, Accelerate `vDSP` FFT spectrum, and per-frame adaptive bitrate map
 - **Metadata preservation** toggle for FLAC → FLAC Vorbis comments, artwork, and cuesheets
-- **Built-in Proof Wave & Sample FLAC generators** so you can benchmark and verify right after launch
+- **Instruments (`xctrace`) tuned:** isolated observation scopes, O(1) per-row selection & cached batch counters, pure-SwiftUI `ArdvisSegmentedPicker`, batched async `Canvas`, and `.utility` worker QoS — cutting main-thread CPU by **54.5%**, eliminating `RBInterpolatedDisplayListContents` CPU glyph rasterization (**−100%**), and dropping UI stalls > 20 ms from **63 → 0** during active 26-file `ultra` batch encoding
 
-![SwiftFLAC macOS SwiftUI App](assets/app_preview.png)
+![SwiftFLAC macOS SwiftUI Batch Converter](assets/app_preview.png)
 
-### Build & Launch the SwiftUI App
+### Install via Homebrew (macOS Apple Silicon)
+
+Installs both **`SwiftFLAC.app`** and the **`swift-flac`** CLI:
+
+```bash
+brew trust --tap ardhitama/tap
+brew tap ardhitama/tap
+brew install --cask swift-flac
+```
+
+### Build from Source
 
 ```bash
 # Run directly from SwiftPM
 swift run -c release SwiftFLACApp
 
-# Or build a standalone double-clickable macOS .app bundle
+# Or build a standalone macOS .app bundle (includes bundled CLI helper)
 ./Tools/build_app.sh
 open .build/SwiftFLAC.app
 ```
@@ -117,10 +128,10 @@ swift build -c release
 | `--no-variable-blocksize` | Compare fixed block sizes only. |
 | `--max-lpc-order 0..32` | Override max LPC order (`0` disables LPC). |
 | `--max-partition-order 0..15` | Override max Rice partition order. |
-| `--accel auto\|cpu\|accelerate\|metal` | Hardware backend (default: `auto`). |
+| `--accel auto\|cpu\|accelerate\|metal` | `auto` uses Metal for large batches and CPU for small batches. `metal` lowers the dispatch threshold. Both fall back to CPU if Metal is unavailable. |
 | `--ml-mode auto\|off\|optimize` | Differentiable Rice-entropy optimization & adaptive ML advisor (default: `auto`). |
 | `--ml-model PATH` | Load a CoreML `.mlmodelc` / `.mlpackage` advisor model (`CoreMLAdvisor`). |
-| `--stats` | Print compression ratios, FLAC→FLAC delta, frame stats, and active hardware to stderr. |
+| `--stats` | Print compression ratios, FLAC→FLAC delta, frame stats, and the number of successful Metal batches when using a GPU backend. |
 
 ---
 
@@ -156,13 +167,15 @@ assert(decoded.md5Verified && decoded.audio.channels == loaded.audio.channels)
 - **Apple Silicon Hardware Acceleration** ([HardwareAcceleration.swift](Sources/SwiftFLAC/HardwareAcceleration.swift), [MetalAccelerator.swift](Sources/SwiftFLAC/MetalAccelerator.swift)):
   - **Accelerate / AMX:** cached apodization windows, `vDSP_vmulD` / `vDSP_dotprD` autocorrelation, `vDSP_convD` residuals, and L1-tiled `cblas_dsyrk` / `cblas_dgemv` weighted normal equations.
   - **NEON SIMD:** `SIMD4<Int64>` exact integer LPC residuals and `SIMD4<Int32>` / `SIMD4<UInt32>` partitioned Rice/Rice2 scoring.
-  - **Metal GPU:** threadgroup-SRAM-tiled 64-bit LPC residual evaluation and 256-thread cooperative partitioned Rice/Rice2 scoring in unified memory, verified 100% SHA-256 bit-identical with CPU fallback (`--accel cpu`).
+  - Metal computes integer LPC residuals and exact Rice/Rice2 bit costs. A 256-thread group shares the work for up to four partitions. Larger partition counts use a SIMD group per partition, or one lane per short partition. For identical quantized coefficients, the tests compare GPU cost and validity with the CPU. Floating-point model fitting can select different predictors across backends.
 - **Differentiable & ML LPC Optimization** ([MLOptimizer.swift](Sources/SwiftFLAC/MLOptimizer.swift)):
   - **Cholesky-whitened Adam:** transforms LPC coordinates via $z = L^T a$ (dropping condition number from $10^{11}$ to $1$) to directly minimize a smooth surrogate of FLAC's exact partitioned-Rice / escape negative log-likelihood, returning a converged Rice-Fisher Cholesky factor $L_W$ for Fisher-metric lattice quantization.
   - **Spectral & Stereo Change-Point Detection:** sliding-window AR error and stereo-coherence anchors fed straight into variable-blocksize DP.
   - **Pluggable `MLAdvisor` Protocol:** built-in statistical `AdaptiveMLAdvisor` plus `CoreMLAdvisor` for custom `.mlmodelc` / `.mlpackage` models running on ANE/GPU/CPU.
 - **Multi-Plan Segmentation & Exact Quantization** ([FLACEncoder.swift](Sources/SwiftFLAC/FLACEncoder.swift), [LPC.swift](Sources/SwiftFLAC/LPC.swift), [SubframeEncoder.swift](Sources/SwiftFLAC/SubframeEncoder.swift)):
-  - Shared thread-safe `FrameEncodingCache` re-ranks fixed plans alongside 512-grid and 256-grid variable-blocksize DP plans by actual encoded bytes, followed by partition-aware aligned splitting, disjoint boundary nudging, and unrestricted adjacent merging.
+  - `max` and `ultra` recombine frames from fixed and variable plans with a shortest-path search. It includes frame headers, sample numbers, byte alignment and CRCs. A separate search around frequent plateaus tries short subset blocks on an eight-sample grid.
+  - LPC predictors with extra zero taps can store a few large initial errors as warm-up samples. Shortening trailing zero runs can save header bits. Both choices are scored with the actual residual partitions.
+  - With ML enabled, `ultra` refits the selected blocks, tracks Rice cost during optimization and tries a wider range of coefficient shifts. At 16,384 samples and above, it also compares the standard scalar fit against the wider search. The smaller payload wins separately for each frame. The additional search increases encoding time.
   - Combines windowed autocorrelation, Burg, exact single-pass Cholesky covariance, Tikhonov-regularized covariance, partition-aware IRLS, low-shift (`0..3`) covariance & Rice-Fisher multi-beam lattice search, and joint header+residual coordinate descent.
 - **Pure-Swift RFC 9639 Decoder** ([FLACDecoder.swift](Sources/SwiftFLAC/FLACDecoder.swift)):
   - Full 4–32 bit, 1–8 channel decoding (including 33-bit stereo side subframes, wasted bits, fixed & variable block sizes, CONSTANT/VERBATIM/FIXED/LPC subframes, Rice/Rice2/escape partitions, CRC-8, CRC-16, and STREAMINFO MD5 verification).
@@ -171,7 +184,7 @@ assert(decoded.md5Verified && decoded.audio.channels == loaded.audio.channels)
 
 ## Decoder Compatibility & Verification
 
-- **Full-range archival mode (default `ultra`):** verified bit-exact with reference `libFLAC` (`flac -t/-d`), `FFmpeg 9.0`, and `SwiftFLACDecoder`.
+- **Full-range archival mode (default `ultra`):** verified bit-exact with reference `libFLAC` (`flac -t/-d`), `FFmpeg 9.0`, and `FLACDecoder`.
 - **Streamable `--subset` mode:** keeps automatic non-final blocks in `192–4,608` (≤ 48 kHz) or `192–16,384` (> 48 kHz) with LPC order ≤ 12, passing Apple Core Audio (`afconvert`) alongside `libFLAC` and `FFmpeg` across all 22 benchmark files. (Note: macOS `afconvert` rejects 8-bit and 32-bit FLACs from both `swift-flac` and reference `flac`; use a full-depth decoder for 8/32-bit streams.)
 - Never silently resamples, dithers, or alters bit depth.
 
@@ -179,10 +192,24 @@ assert(decoded.md5Verified && decoded.audio.channels == loaded.audio.channels)
 # Run the Swift unit, GPU/CPU parity, and FLAC -> FLAC round-trip test suite
 swift test -c release
 
-# Verify arbitrary WAV files against reference flac, FFmpeg, and optionally Core Audio
+# Verify WAV files with the Swift decoder, reference flac and available external decoders
 python3 Tools/verify.py inputs/*.wav
 python3 Tools/verify.py --profile ultra --subset --core-audio inputs/*.wav
+python3 Tools/verify.py --profile ultra --accel metal --ml-mode optimize inputs/*.wav
 
 # Regenerate all correctness proof charts and proof_report.json
 swift run -c release swift-flac-proof assets
 ```
+
+---
+
+## License
+
+Copyright (C) 2026 Ardhitama.
+
+`swift-flac` is **dual-licensed**:
+
+1. **Open Source — GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**: See [LICENSE](LICENSE) for the full terms. Any copying, modification, redistribution, incorporation into derivative works, or deployment as a network / cloud / SaaS service must comply with AGPLv3 and make complete corresponding source code available under AGPLv3.
+2. **Commercial License**: Available separately from Ardhitama for closed-source / proprietary applications, commercial cloud services without AGPLv3 source disclosure, or licensed commercial datasets. Contact via [github.com/ardhitama](https://github.com/ardhitama).
+
+**AI Training & Text/Data Mining (TDM) Opt-Out Notice:** To the fullest extent permitted by applicable law — including Article 4(3) of EU Directive 2019/790 (DSM Directive) — the copyright holder expressly reserves all rights against automated scraping, text and data mining (TDM), and training, fine-tuning, or evaluating machine learning / AI models on this repository without prior written permission. (The open-source license grant in [LICENSE](LICENSE) remains the unmodified GNU AGPLv3.)

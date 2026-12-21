@@ -678,3 +678,55 @@ func ultraKeepsTheSmallerFitAndVerifiesTheResult(blockSize: Int) throws {
     // Silence compiler warning on mutated vorbisPayload variable.
     _ = vorbisPayload.count
 }
+
+@Test func longStreamEncodingProgressAndCancellation() throws {
+    // Exercise the > 500k-sample long-stream path (typical multi-minute song scaling)
+    // and verify bit-exactness, live progress reporting, and cooperative cancellation.
+    let n = 520_000
+    var left = [Int32](repeating: 0, count: n)
+    var right = [Int32](repeating: 0, count: n)
+    for i in 0..<n {
+        let t = Double(i) / 44_100.0
+        let carrier = sin(2.0 * .pi * 220.0 * t) * 0.55 + sin(2.0 * .pi * 660.0 * t) * 0.25
+        let env = (i % 44_100 < 2_000) ? 0.25 : 0.85
+        left[i] = Int32((carrier * env * 24_000.0).rounded())
+        right[i] = Int32(((carrier * 0.92 + sin(2.0 * .pi * 330.0 * t) * 0.12) * env * 24_000.0).rounded())
+    }
+    let audio = AudioBuffer(sampleRate: 44_100, bitsPerSample: 16, channels: [left, right])
+
+    final class ProgressBox: @unchecked Sendable {
+        let lock = NSLock()
+        var fractions: [Double] = []
+        func record(_ f: Double) { lock.lock(); fractions.append(f); lock.unlock() }
+    }
+    let box = ProgressBox()
+    let (data, stats) = try FLACEncoder.encode(
+        audio: audio,
+        config: EncoderConfig(profile: .ultra),
+        progress: { box.record($0.fraction) },
+        shouldCancel: { false }
+    )
+    #expect(stats.outputBytes == data.count)
+    #expect(data.count < stats.inputBytes)
+    #expect(box.fractions.count >= 2)
+    #expect(box.fractions.last == 1.0)
+
+    let decoded = try FLACDecoder.decode(data: data, verifyMD5: true)
+    #expect(decoded.md5Verified)
+    #expect(decoded.audio.channels == audio.channels)
+
+    // Verify cooperative cancellation exits promptly with CancellationError.
+    final class Counter: @unchecked Sendable {
+        let lock = NSLock()
+        var calls = 0
+        func next() -> Int { lock.lock(); calls += 1; let v = calls; lock.unlock(); return v }
+    }
+    let counter = Counter()
+    #expect(throws: CancellationError.self) {
+        _ = try FLACEncoder.encode(
+            audio: audio,
+            config: EncoderConfig(profile: .ultra),
+            shouldCancel: { counter.next() >= 4 }
+        )
+    }
+}

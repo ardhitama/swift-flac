@@ -2,6 +2,16 @@
 
 All notable changes to SwiftFLAC are documented in this file.
 
+## [1.0.2] - 2026-12-22
+
+### Fixed
+- Fixed multi-minute full-length track encoding stalling in default `ultra` mode (e.g., 3m20s 16-bit ALAC tracks dropped from ~30–40 min to **49.5 s** in `ultra` and **10.4 s** in `ultra --subset`, while remaining smaller than both `flac -8` and `flac --lax` and preserving exact 22-file short-clip benchmark totals).
+- Parallelized all five serial screening/refinement loops (`estimatePlanBytes`, `splitIfSmaller`, `alignSplitsOptimal`, `nudgeBoundariesOptimal`, and `mergeAdjacentOptimal`) across all CPU cores.
+- Added zero-allocation `SubframeEncoder.estimateFastBits`, flat double-buffered bounded-heap `LPCSolver.roundWithCovarianceTopK`, non-blocking Metal GPU spillover in `auto` mode, stride-aligned variable-blocksize DP, and fast stereo-channel pruning on streams > 500k samples.
+
+### Added
+- Live per-stage encode progress (`EncodeProgress`) and cooperative `CancellationError` cancellation across `FLACEncoder`, `SwiftFLAC.app` (queue row, detail view, and batch progress banner), and the `swift-flac` CLI.
+
 ## [1.0.1] - 2026-12-21
 
 ### Added

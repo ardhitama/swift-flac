@@ -35,18 +35,19 @@ private struct BatchProgressBannerView: View {
         if store.isEncodingBatch && store.batchTotalTargetCount > 0 {
             VStack(alignment: .leading, spacing: ArdvisSpacing.space3) {
                 HStack {
-                    Text("Converting \(store.batchProcessedCount) of \(store.batchTotalTargetCount)")
+                    let currentIndex = min(store.batchProcessedCount + 1, store.batchTotalTargetCount)
+                    let stageSuffix = store.activeStageText.isEmpty ? "" : " · \(store.activeStageText)"
+                    Text("Converting \(currentIndex) of \(store.batchTotalTargetCount)\(stageSuffix)")
                         .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(Color.ardvis(\.text))
                         .monospacedDigit()
+                        .lineLimit(1)
                     Spacer()
-                    if store.totalSourceBytesCompleted > 0 {
-                        let pct = (Double(store.totalOutputBytesCompleted - store.totalSourceBytesCompleted) / Double(store.totalSourceBytesCompleted)) * 100.0
-                        Text(String(format: "%+.1f%%", pct))
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Color.ardvis(\.positive))
-                            .monospacedDigit()
-                    }
+                    let pctDone = Int((store.batchProgressFraction * 100.0).rounded())
+                    Text("\(pctDone)%")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color.ardvis(\.secondaryText))
+                        .monospacedDigit()
                 }
 
                 ProgressView(value: store.batchProgressFraction)
@@ -157,7 +158,9 @@ private struct QueueRowView: View {
         case .queued:
             return ByteFormat.format(item.sourceFileBytes)
         case .encoding:
-            return "Converting…"
+            let stage = item.progressStage.isEmpty ? "Converting" : item.progressStage
+            let pct = Int((item.progress * 100.0).rounded())
+            return "\(stage) · \(pct)%"
         case .completed(let r):
             return r.compactSpecsText
         case .failed(let msg):
@@ -168,6 +171,11 @@ private struct QueueRowView: View {
     @ViewBuilder
     private var trailingSummary: some View {
         switch item.state {
+        case .encoding:
+            Text("\(Int((item.progress * 100.0).rounded()))%")
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Color.ardvis(\.info))
+                .monospacedDigit()
         case .completed(let report):
             VStack(alignment: .trailing, spacing: ArdvisSpacing.space1) {
                 Text(report.deltaPercentText)

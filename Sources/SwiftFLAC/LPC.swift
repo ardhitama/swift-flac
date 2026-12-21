@@ -404,47 +404,141 @@ public enum LPCSolver {
         guard beamWidth > 0, topK > 0, order > 0, stride >= order, factor.count == stride * stride,
               factor[(order - 1) * (stride + 1)] > 0 else { return [] }
         let scale = Double(1 << shift)
-        let target = coeffs.map { $0 * scale }
-        struct Path {
-            var taps: [Int32]
-            var energy: Double
-        }
-        var paths = [Path(taps: [Int32](repeating: 0, count: order), energy: 0)]
-        var candidates: [(source: Int, tap: Int32, energy: Double)] = []
+        var target = [Double](repeating: 0, count: order)
+        for i in 0..<order { target[i] = coeffs[i] * scale }
+
+        // Flat double-buffered beam storage avoids ~1,500 per-path [Int32] CoW allocations per call.
+        var curTaps = [Int32](repeating: 0, count: beamWidth * order)
+        var nextTaps = [Int32](repeating: 0, count: beamWidth * order)
+        var curEnergy = [Double](repeating: 0, count: beamWidth)
+        var nextEnergy = [Double](repeating: 0, count: beamWidth)
+        var pathCount = 1
+
         let finalKeep = min(max(1, topK), max(1, beamWidth))
-        for i in (0..<order).reversed() {
-            candidates.removeAll(keepingCapacity: true)
-            let diagonal = factor[i * (stride + 1)]
-            guard diagonal > 0.0 && diagonal.isFinite else { return [] }
-            for (index, path) in paths.enumerated() {
-                var error = 0.0
-                for j in (i + 1)..<order {
-                    error += factor[j * stride + i] * (Double(path.taps[j]) - target[j])
-                }
-                let center = target[i] - error / diagonal
-                guard center.isFinite else { continue }
-                let nearest = Int(max(-16384, min(16383, center.rounded())))
+        // Maintain top-`keep` lowest-energy candidates in a bounded max-heap (zero full Timsort/_merge).
+        var heapSrc = [Int](repeating: 0, count: beamWidth)
+        var heapTap = [Int32](repeating: 0, count: beamWidth)
+        var heapEng = [Double](repeating: 0, count: beamWidth)
+
+        factor.withUnsafeBufferPointer { fPtr in
+            let fBase = fPtr.baseAddress!
+            for i in (0..<order).reversed() {
+                let diagonal = fBase[i * (stride + 1)]
+                guard diagonal > 0.0 && diagonal.isFinite else { pathCount = 0; return }
+                let invDiag = 1.0 / diagonal
+                let keep = (i == 0) ? finalKeep : beamWidth
                 let radius = (i == 0) ? (topK > 1 ? 1 : 0) : (i <= 3 ? 3 : 1)
-                for q in max(-16384, nearest - radius)...min(16383, nearest + radius) {
-                    let delta = (Double(q) - center) * diagonal
-                    candidates.append((index, Int32(q), path.energy + delta * delta))
+                var heapSize = 0
+
+                for index in 0..<pathCount {
+                    let rowBase = index * order
+                    var error = 0.0
+                    var j = i + 1
+                    while j < order {
+                        error += fBase[j * stride + i] * (Double(curTaps[rowBase + j]) - target[j])
+                        j += 1
+                    }
+                    let center = target[i] - error * invDiag
+                    guard center.isFinite else { continue }
+                    let nearest = Int(max(-16384.0, min(16383.0, center.rounded())))
+                    let loQ = max(-16384, nearest - radius)
+                    let hiQ = min(16383, nearest + radius)
+                    let baseEnergy = curEnergy[index]
+
+                    var q = loQ
+                    while q <= hiQ {
+                        let delta = (Double(q) - center) * diagonal
+                        let energy = baseEnergy + delta * delta
+                        if heapSize < keep {
+                            // Push onto max-heap (largest energy at root 0).
+                            var pos = heapSize
+                            heapSize += 1
+                            while pos > 0 {
+                                let parent = (pos - 1) >> 1
+                                if heapEng[parent] >= energy { break }
+                                heapEng[pos] = heapEng[parent]
+                                heapSrc[pos] = heapSrc[parent]
+                                heapTap[pos] = heapTap[parent]
+                                pos = parent
+                            }
+                            heapEng[pos] = energy
+                            heapSrc[pos] = index
+                            heapTap[pos] = Int32(q)
+                        } else if energy < heapEng[0] {
+                            // Replace root and sift down.
+                            var pos = 0
+                            while true {
+                                let left = (pos << 1) + 1
+                                if left >= keep { break }
+                                let right = left + 1
+                                let child = (right < keep && heapEng[right] > heapEng[left]) ? right : left
+                                if energy >= heapEng[child] { break }
+                                heapEng[pos] = heapEng[child]
+                                heapSrc[pos] = heapSrc[child]
+                                heapTap[pos] = heapTap[child]
+                                pos = child
+                            }
+                            heapEng[pos] = energy
+                            heapSrc[pos] = index
+                            heapTap[pos] = Int32(q)
+                        }
+                        q += 1
+                    }
                 }
-            }
-            guard !candidates.isEmpty else { return [] }
-            candidates.sort { $0.energy < $1.energy }
-            let keep = (i == 0) ? finalKeep : beamWidth
-            paths = candidates.prefix(keep).map { candidate in
-                var path = paths[candidate.source]
-                path.taps[i] = candidate.tap
-                path.energy = candidate.energy
-                return path
+
+                guard heapSize > 0 else { pathCount = 0; return }
+
+                // Extract in ascending energy order (heapsort on <= beamWidth items, zero allocations).
+                var sortedCount = heapSize
+                while sortedCount > 1 {
+                    sortedCount -= 1
+                    let maxE = heapEng[0], maxS = heapSrc[0], maxT = heapTap[0]
+                    let lastE = heapEng[sortedCount], lastS = heapSrc[sortedCount], lastT = heapTap[sortedCount]
+                    heapEng[sortedCount] = maxE
+                    heapSrc[sortedCount] = maxS
+                    heapTap[sortedCount] = maxT
+                    var pos = 0
+                    while true {
+                        let left = (pos << 1) + 1
+                        if left >= sortedCount { break }
+                        let right = left + 1
+                        let child = (right < sortedCount && heapEng[right] > heapEng[left]) ? right : left
+                        if lastE >= heapEng[child] { break }
+                        heapEng[pos] = heapEng[child]
+                        heapSrc[pos] = heapSrc[child]
+                        heapTap[pos] = heapTap[child]
+                        pos = child
+                    }
+                    heapEng[pos] = lastE
+                    heapSrc[pos] = lastS
+                    heapTap[pos] = lastT
+                }
+
+                for k in 0..<heapSize {
+                    let srcBase = heapSrc[k] * order
+                    let dstBase = k * order
+                    var t = i + 1
+                    while t < order {
+                        nextTaps[dstBase + t] = curTaps[srcBase + t]
+                        t += 1
+                    }
+                    nextTaps[dstBase + i] = heapTap[k]
+                    nextEnergy[k] = heapEng[k]
+                }
+                swap(&curTaps, &nextTaps)
+                swap(&curEnergy, &nextEnergy)
+                pathCount = heapSize
             }
         }
+
+        guard pathCount > 0 else { return [] }
         var results: [QuantizedLPC] = []
-        results.reserveCapacity(paths.count)
+        results.reserveCapacity(pathCount)
         var seen = Set<QuantizedLPC>()
-        for p in paths {
-            let q = compactQuantized(QuantizedLPC(order: order, precision: 15, shift: shift, coeffs: p.taps))
+        for k in 0..<pathCount {
+            let base = k * order
+            let taps = Array(curTaps[base..<(base + order)])
+            let q = compactQuantized(QuantizedLPC(order: order, precision: 15, shift: shift, coeffs: taps))
             if !q.coeffs.allSatisfy({ $0 == 0 }) && seen.insert(q).inserted {
                 results.append(q)
             }

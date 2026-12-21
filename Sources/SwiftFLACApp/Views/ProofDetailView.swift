@@ -169,15 +169,26 @@ struct ProofDetailView: View {
     }
 
     private var encodingPlaceholder: some View {
-        VStack(spacing: ArdvisSpacing.space5) {
-            ProgressView()
-                .controlSize(.regular)
-            Text("Converting with \(store.profile.rawValue.capitalized) profile…")
+        let pct = Int((item.progress * 100.0).rounded())
+        let stage = item.progressStage.isEmpty ? "Converting" : item.progressStage
+        return VStack(spacing: ArdvisSpacing.space5) {
+            Text("\(stage) with \(store.profile.rawValue.capitalized) profile · \(pct)%")
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(Color.ardvis(\.text))
+                .monospacedDigit()
+
+            ProgressView(value: item.progress)
+                .progressViewStyle(.linear)
+                .frame(maxWidth: 320)
+
             Text("Running Accelerate/AMX, NEON SIMD, and Metal GPU optimization.")
                 .font(.system(size: 12))
                 .foregroundStyle(Color.ardvis(\.secondaryText))
+
+            Button("Cancel") {
+                store.cancelEncoding()
+            }
+            .ardvisContentButton()
         }
         .frame(maxWidth: .infinity, minHeight: 280)
         .ardvisCard()

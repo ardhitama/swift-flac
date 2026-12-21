@@ -110,6 +110,23 @@ private struct DiscoveredAudioFile: Sendable {
     let fileBytes: Int
 }
 
+private final class AtomicCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
 @MainActor
 @Observable
 public final class AudioJobItem: Identifiable {
@@ -121,6 +138,8 @@ public final class AudioJobItem: Identifiable {
     public var sourceFormatLabel: String
     public var sourceFileBytes: Int
     public var state: EncodeJobState = .queued
+    public var progress: Double = 0
+    public var progressStage: String = ""
     /// Updated in O(1) for only the 2 affected rows on selection change, avoiding O(N) list invalidation.
     public var isSelected: Bool = false
 
@@ -154,6 +173,8 @@ public final class EncoderStore {
     public private(set) var totalOutputBytesCompleted: Int = 0
     public private(set) var batchTotalTargetCount: Int = 0
     public private(set) var batchProcessedCount: Int = 0
+    public private(set) var activeItemProgress: Double = 0
+    public private(set) var activeStageText: String = ""
 
     // Encoder Configuration — defaults to MAXIMUM COMPRESSION (.ultra)
     public var profile: CompressionProfile = .ultra
@@ -176,6 +197,7 @@ public final class EncoderStore {
     public var statusMessage: String? = nil
 
     private var batchTask: Task<Void, Never>? = nil
+    private var activeCancelFlag: AtomicCancelFlag? = nil
     private var audioPlayer: AVAudioPlayer? = nil
     private var knownPaths: Set<String> = []
 
@@ -183,7 +205,8 @@ public final class EncoderStore {
 
     public var batchProgressFraction: Double {
         guard batchTotalTargetCount > 0 else { return 0 }
-        return min(1.0, Double(batchProcessedCount) / Double(batchTotalTargetCount))
+        let combined = Double(batchProcessedCount) + (isEncodingBatch ? activeItemProgress : 0.0)
+        return min(1.0, combined / Double(batchTotalTargetCount))
     }
 
     public var activeConfigSnapshot: EncoderConfig {
@@ -289,11 +312,20 @@ public final class EncoderStore {
     }
 
     public func cancelEncoding() {
+        activeCancelFlag?.cancel()
+        activeCancelFlag = nil
         batchTask?.cancel()
         batchTask = nil
         isEncodingBatch = false
         batchTotalTargetCount = 0
         batchProcessedCount = 0
+        activeItemProgress = 0
+        activeStageText = ""
+        for item in items where item.state.isRunning {
+            item.state = .queued
+            item.progress = 0
+            item.progressStage = ""
+        }
     }
 
     public func encodePending() {
@@ -351,47 +383,85 @@ public final class EncoderStore {
         isEncodingBatch = true
         batchTotalTargetCount = targets.count
         batchProcessedCount = 0
+        activeItemProgress = 0
+        activeStageText = ""
 
         let config = activeConfigSnapshot
         let keepMeta = preserveMetadata
         let doVerify = verifyLossless
         let mode = outputMode
         let customDir = customOutputDirectory
+        let cancelFlag = AtomicCancelFlag()
+        activeCancelFlag = cancelFlag
 
         batchTask = Task {
             for item in targets {
-                if Task.isCancelled { break }
+                if Task.isCancelled || cancelFlag.isCancelled { break }
                 let srcURL = item.sourceURL
                 let outURL = Self.resolveOutputURL(for: srcURL, mode: mode, customDir: customDir)
 
                 // Single state transition into .encoding (avoids redundant back-to-back SwiftUI row update).
+                item.progress = 0.01
+                item.progressStage = "Reading"
+                activeItemProgress = 0.01
+                activeStageText = "Reading"
                 item.state = .encoding(startedAt: Date())
                 do {
                     // Use .utility QoS so heavy multi-core FLAC/Metal compression never starves the Main Thread or WindowServer.
+                    let onProgress: @Sendable (Double, String) -> Void = { [self, item] fraction, stage in
+                        Task { @MainActor in
+                            guard !cancelFlag.isCancelled, item.state.isRunning else { return }
+                            item.progress = fraction
+                            item.progressStage = stage
+                            self.activeItemProgress = fraction
+                            self.activeStageText = stage
+                        }
+                    }
                     let report = try await Task.detached(priority: .utility) {
                         try Self.performEncodeAndVerify(
                             sourceURL: srcURL,
                             outputURL: outURL,
                             config: config,
                             preserveMetadata: keepMeta,
-                            verifyLossless: doVerify
+                            verifyLossless: doVerify,
+                            shouldCancel: { cancelFlag.isCancelled },
+                            onProgress: onProgress
                         )
                     }.value
-                    if Task.isCancelled { break }
+                    if Task.isCancelled || cancelFlag.isCancelled { break }
+                    item.progress = 1.0
+                    item.progressStage = ""
+                    activeItemProgress = 0
+                    activeStageText = ""
                     item.sourceFormatLabel = report.sourceFormat.displayName
                     item.sourceFileBytes = report.sourceFileBytes
                     item.state = .completed(report)
                     totalCompletedCount += 1
                     totalSourceBytesCompleted += report.sourceFileBytes
                     totalOutputBytesCompleted += report.outputBytes
+                } catch is CancellationError {
+                    item.state = .queued
+                    item.progress = 0
+                    item.progressStage = ""
+                    break
                 } catch {
-                    if Task.isCancelled { break }
+                    if Task.isCancelled || cancelFlag.isCancelled {
+                        item.state = .queued
+                        item.progress = 0
+                        item.progressStage = ""
+                        break
+                    }
+                    item.progress = 0
+                    item.progressStage = ""
                     item.state = .failed("Couldn’t encode \"\(item.fileName)\". \(error)")
                     totalFailedCount += 1
                 }
                 batchProcessedCount += 1
             }
+            activeItemProgress = 0
+            activeStageText = ""
             isEncodingBatch = false
+            activeCancelFlag = nil
             batchTask = nil
         }
     }
@@ -574,22 +644,40 @@ public final class EncoderStore {
         outputURL: URL,
         config: EncoderConfig,
         preserveMetadata: Bool,
-        verifyLossless: Bool
+        verifyLossless: Bool,
+        shouldCancel: @escaping @Sendable () -> Bool = { false },
+        onProgress: @escaping @Sendable (Double, String) -> Void = { _, _ in }
     ) throws -> EncodeJobReport {
         let start = Date()
+        if shouldCancel() { throw CancellationError() }
+        onProgress(0.02, "Reading")
         let loaded = try AudioInputReader.read(url: sourceURL)
         let audio = loaded.audio
+        if shouldCancel() { throw CancellationError() }
 
         guard config.supports(sampleRate: audio.sampleRate, bitsPerSample: audio.bitsPerSample) else {
             throw WAVError.unsupportedFormat("Format (\(audio.sampleRate) Hz, \(audio.bitsPerSample)-bit) cannot fit subset frame headers.")
         }
 
         let metaBlocks = preserveMetadata ? loaded.sourceMetadataBlocks : []
-        let (encoded, stats) = FLACEncoder.encode(audio: audio, config: config, metadataBlocks: metaBlocks)
+        let (encoded, stats) = try FLACEncoder.encode(
+            audio: audio,
+            config: config,
+            metadataBlocks: metaBlocks,
+            progress: { p in
+                // Map encoder progress [0...1] into [0.05...0.92] so reading & verification have room.
+                let mapped = 0.05 + 0.87 * p.fraction
+                onProgress(mapped, p.stage)
+            },
+            shouldCancel: shouldCancel
+        )
+        if shouldCancel() { throw CancellationError() }
+        onProgress(0.94, "Writing")
         try encoded.write(to: outputURL, options: .atomic)
         let elapsed = Date().timeIntervalSince(start)
 
         // Single-pass decode + exact sample verification (avoids redundant array equality scan).
+        onProgress(0.96, verifyLossless ? "Verifying" : "Inspecting")
         let decoded = try FLACDecoder.decode(data: encoded, verifyMD5: verifyLossless)
         var maxErr: Int64 = 0
         let shapeMatched = decoded.audio.channelCount == audio.channelCount && decoded.audio.frameCount == audio.frameCount

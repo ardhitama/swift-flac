@@ -22,6 +22,9 @@ public struct EncoderConfig: Sendable {
 
     // Enabled internally for a second fit on the winning ultra frames.
     var refineFinalModels = false
+    // Enabled internally for multi-minute streams (> 500k samples) to keep full-song
+    // ultra/max encodes responsive while keeping short archival clips unchanged.
+    var longStreamMode = false
 
     public init(
         profile: CompressionProfile = .ultra,
@@ -177,6 +180,245 @@ public enum SubframeEncoder {
         if mask == 0 { return 0 } // Constant 0 doesn't need wasted_bits flag.
         let tz = mask.trailingZeroBitCount
         return min(tz, bps - 1)
+    }
+
+    /// Fast exact bit-cost estimator used for fixed-block screening and variable-blocksize DP.
+    /// Produces the same bit costs as `encodeFast` without allocating `EncodedSubframe` payloads,
+    /// `[RicePartition]` arrays, or redundant multi-pass residual buffers.
+    public static func estimateFastBits(
+        samples rawSamples: UnsafeBufferPointer<Int64>,
+        count n: Int,
+        bps: Int,
+        config: EncoderConfig,
+        sampleRate: Int
+    ) -> Int {
+        let wasted = detectWastedBits(samples: rawSamples, count: n, bps: bps)
+        let subBPS = bps - wasted
+        let baseHeaderBits = 8 + (wasted > 0 ? wasted : 0)
+
+        var wide = [Int64](repeating: 0, count: n)
+        var fitsInt32 = true
+        let int32Min = Int64(Int32.min)
+        let int32Max = Int64(Int32.max)
+        for i in 0..<n {
+            let v = (wasted > 0) ? (rawSamples[i] >> wasted) : rawSamples[i]
+            wide[i] = v
+            if v < int32Min || v > int32Max { fitsInt32 = false }
+        }
+
+        let first = wide[0]
+        var isConst = true
+        for i in 1..<n {
+            if wide[i] != first { isConst = false; break }
+        }
+        if isConst { return baseHeaderBits + subBPS }
+
+        var bestBits = baseHeaderBits + n * subBPS
+        let maxPOrder = min(config.effectiveMaxPartitionOrder(), 6)
+        let allowEscape = config.allowEscapeCoding
+
+        var residualsBuf = [Int32](repeating: 0, count: n)
+        let maxFixedOrder = min(4, n - 1)
+        for order in 0...maxFixedOrder {
+            guard computeFixedResiduals(samples: wide, count: n, order: order, into: &residualsBuf) else { continue }
+            let rCount = n - order
+            let rBits = residualsBuf.withUnsafeBufferPointer {
+                RiceCoder.estimateBits(
+                    residuals: $0, blocksize: n, predictorOrder: order,
+                    maxPartitionOrder: maxPOrder, allowEscape: allowEscape
+                )
+            }
+            let bits = baseHeaderBits + order * subBPS + rBits
+            if bits < bestBits { bestBits = bits }
+
+            if !config.longStreamMode && (config.profile == .max || config.profile == .ultra) {
+                let limit = min(config.effectiveMaxLPCOrder(sampleRate: sampleRate), n - 1)
+                let last = min(limit, order + 8)
+                guard last > order else { continue }
+                let precision = [1, 2, 3, 3, 4][order]
+                for extended in (order + 1)...last {
+                    let header = baseHeaderBits + 9 + extended * (subBPS + precision)
+                    if header + 10 >= bestBits { break }
+                    let drop = extended - order
+                    let before = RiceCoder.zigzag(residualsBuf[drop - 1])
+                    let after = RiceCoder.zigzag(residualsBuf[drop])
+                    guard before >= 32, before >> 3 > after else { continue }
+                    let extBits = residualsBuf.withUnsafeBufferPointer { buffer in
+                        RiceCoder.estimateBits(
+                            residuals: UnsafeBufferPointer(rebasing: buffer[drop..<rCount]),
+                            blocksize: n, predictorOrder: extended,
+                            maxPartitionOrder: maxPOrder, allowEscape: allowEscape
+                        )
+                    }
+                    let total = header + extBits
+                    if total < bestBits { bestBits = total }
+                }
+            }
+        }
+
+        let affordableOrder = (bestBits - baseHeaderBits - 9 - 10) / (subBPS + 1)
+        let maxLPC = min(config.effectiveMaxLPCOrder(sampleRate: sampleRate), n - 1, affordableOrder)
+        guard maxLPC >= 1, n >= 4 else { return bestBits }
+
+        var i32 = [Int32](repeating: 0, count: fitsInt32 ? n : 0)
+        var doubleSamples = [Double](repeating: 0, count: n)
+        var rawEnergy = 0.0
+        for i in 0..<n {
+            let v = wide[i]
+            if fitsInt32 { i32[i] = Int32(v) }
+            let d = Double(v)
+            doubleSamples[i] = d
+            rawEnergy += d * d
+        }
+        let rawMeanEnergy = rawEnergy / Double(n)
+        guard rawMeanEnergy > 0.0 else { return bestBits }
+
+        let quickZeroShiftTaps: [[Int32]] = [
+            [1, 1, -1],
+            [1, 1, 0, -1, -1, 1],
+            [2, 0, -2, 1],
+            [1, 1, 1, -1, -1, -1],
+        ]
+        for taps in quickZeroShiftTaps where taps.count <= maxLPC {
+            let qlp = LPCSolver.compactQuantized(QuantizedLPC(order: taps.count, precision: 3, shift: 0, coeffs: taps))
+            let ok = fitsInt32
+                ? i32.withUnsafeBufferPointer { LPCSolver.computeResiduals(samples: $0, count: n, qlp: qlp, into: &residualsBuf) }
+                : wide.withUnsafeBufferPointer { LPCSolver.computeResidualsWide(samples: $0, count: n, qlp: qlp, into: &residualsBuf) }
+            guard ok else { continue }
+            let rBits = residualsBuf.withUnsafeBufferPointer {
+                RiceCoder.estimateBits(
+                    residuals: $0, blocksize: n, predictorOrder: qlp.order,
+                    maxPartitionOrder: maxPOrder, allowEscape: allowEscape
+                )
+            }
+            let bits = baseHeaderBits + qlp.order * (subBPS + qlp.precision) + 9 + rBits
+            if bits < bestBits { bestBits = bits }
+        }
+
+        let defaultPrecision = defaultQLPPrecision(blocksize: n, bps: subBPS, mode: .screening)
+        var windowed = [Double](repeating: 0, count: n)
+        var autoc = [Double](repeating: 0, count: maxLPC + 1)
+        var rawCandidates: [[Double]] = []
+        rawCandidates.reserveCapacity(12)
+
+        func appendTop(_ coeffsList: [[Double]], _ errors: [Double], scale: Double, limit: Int) {
+            guard !coeffsList.isEmpty else { return }
+            var scored: [(idx: Int, score: Double)] = []
+            scored.reserveCapacity(coeffsList.count)
+            for idx in 0..<coeffsList.count {
+                let score = LPCSolver.estimateSubframeBitsFromError(
+                    error: errors[idx] * scale,
+                    blocksize: n,
+                    order: idx + 1,
+                    subframeBPS: subBPS,
+                    precision: defaultPrecision
+                )
+                scored.append((idx, score))
+            }
+            scored.sort { $0.score < $1.score }
+            let take = min(limit, scored.count)
+            for i in 0..<take { rawCandidates.append(coeffsList[scored[i].idx]) }
+        }
+
+        doubleSamples.withUnsafeBufferPointer { sPtr in
+            for window in [ApodizationWindow.hann, ApodizationWindow.tukey(0.5)] {
+                let weights = window.cachedWeights(count: n)
+                weights.withUnsafeBufferPointer { wPtr in
+                    HardwareAccel.windowAndAutocorrelate(
+                        samples: sPtr, window: wPtr, count: n, maxLag: maxLPC,
+                        windowedScratch: &windowed, into: &autoc, mode: config.acceleration
+                    )
+                }
+                guard autoc[0] > 0 else { continue }
+                let (coeffsList, errors) = LPCSolver.levinsonDurbin(autoc: autoc, maxOrder: maxLPC)
+                appendTop(coeffsList, errors, scale: rawMeanEnergy / autoc[0], limit: 2)
+            }
+        }
+
+        if n <= 32768 && fitsInt32 {
+            let fit = i32.withUnsafeBufferPointer {
+                LPCSolver.covarianceFit(samples: $0, count: n, maxOrder: maxLPC, accelMode: config.acceleration)
+            }
+            appendTop(fit.coeffsByOrder, fit.errors, scale: 1.0, limit: 4)
+            if !fit.factor.isEmpty && n >= 128 && bestBits < 7 * n {
+                for ord in [6, 12, 18] where ord <= fit.coeffsByOrder.count {
+                    let model = fit.coeffsByOrder[ord - 1]
+                    for sh in [0, 1] {
+                        guard let qlp = LPCSolver.roundWithCovariance(
+                            coeffs: model, shift: sh, factor: fit.factor, beamWidth: 4
+                        ) else { continue }
+                        let ok = i32.withUnsafeBufferPointer {
+                            LPCSolver.computeResiduals(samples: $0, count: n, qlp: qlp, into: &residualsBuf)
+                        }
+                        guard ok else { continue }
+                        let rBits = residualsBuf.withUnsafeBufferPointer {
+                            RiceCoder.estimateBits(
+                                residuals: $0, blocksize: n, predictorOrder: qlp.order,
+                                maxPartitionOrder: maxPOrder, allowEscape: allowEscape
+                            )
+                        }
+                        let bits = baseHeaderBits + qlp.order * (subBPS + qlp.precision) + 9 + rBits
+                        if bits < bestBits { bestBits = bits }
+                    }
+                }
+            }
+        }
+
+        var screened: [(qlp: QuantizedLPC, screenBits: Int)] = []
+        screened.reserveCapacity(rawCandidates.count)
+        var seen = Set<QuantizedLPC>()
+        seen.reserveCapacity(rawCandidates.count)
+
+        for floatCoeffs in rawCandidates {
+            guard let rawQLP = LPCSolver.quantize(coeffs: floatCoeffs, precision: defaultPrecision) else { continue }
+            let qlp = LPCSolver.compactQuantized(rawQLP)
+            if qlp.coeffs.allSatisfy({ $0 == 0 }) || !seen.insert(qlp).inserted { continue }
+            let ok = fitsInt32
+                ? i32.withUnsafeBufferPointer { LPCSolver.computeResiduals(samples: $0, count: n, qlp: qlp, into: &residualsBuf) }
+                : wide.withUnsafeBufferPointer { LPCSolver.computeResidualsWide(samples: $0, count: n, qlp: qlp, into: &residualsBuf) }
+            guard ok else { continue }
+            let hdr = baseHeaderBits + qlp.order * (subBPS + qlp.precision) + 9
+            let rBits = residualsBuf.withUnsafeBufferPointer {
+                RiceCoder.screenBits(
+                    residuals: $0, blocksize: n, predictorOrder: qlp.order,
+                    maxPartitionOrder: maxPOrder, allowEscape: allowEscape
+                )
+            }
+            screened.append((qlp, hdr + rBits))
+        }
+        screened.sort { $0.screenBits < $1.screenBits }
+
+        // Evaluate only top-3 unique candidates directly with single-pass exact RiceCoder.estimateBits.
+        var selectedQLPs: [QuantizedLPC] = []
+        selectedQLPs.reserveCapacity(3)
+        var seenOrders = Set<Int>()
+        for i in 0..<min(2, screened.count) {
+            selectedQLPs.append(screened[i].qlp)
+            seenOrders.insert(screened[i].qlp.order)
+        }
+        for cand in screened.dropFirst(min(2, screened.count)) {
+            if selectedQLPs.count >= 3 { break }
+            if seenOrders.insert(cand.qlp.order).inserted { selectedQLPs.append(cand.qlp) }
+        }
+        for cand in screened.dropFirst(min(2, screened.count)) where selectedQLPs.count < 3 {
+            if !selectedQLPs.contains(cand.qlp) { selectedQLPs.append(cand.qlp) }
+        }
+
+        for qlp in selectedQLPs {
+            let ok = fitsInt32
+                ? i32.withUnsafeBufferPointer { LPCSolver.computeResiduals(samples: $0, count: n, qlp: qlp, into: &residualsBuf) }
+                : wide.withUnsafeBufferPointer { LPCSolver.computeResidualsWide(samples: $0, count: n, qlp: qlp, into: &residualsBuf) }
+            guard ok else { continue }
+            let rBits = residualsBuf.withUnsafeBufferPointer {
+                RiceCoder.estimateBits(
+                    residuals: $0, blocksize: n, predictorOrder: qlp.order,
+                    maxPartitionOrder: maxPOrder, allowEscape: allowEscape
+                )
+            }
+            let bits = baseHeaderBits + qlp.order * (subBPS + qlp.precision) + 9 + rBits
+            if bits < bestBits { bestBits = bits }
+        }
+        return bestBits
     }
 
     public static func encodeFast(
@@ -338,7 +580,7 @@ public enum SubframeEncoder {
             // Extending the warm-up leaves all subsequent predictions
             // unchanged. Price only the suffix, including its new partition
             // boundaries, then copy samples just for a winning alternative.
-            if config.profile == .max || config.profile == .ultra {
+            if mode == .max || mode == .ultra {
                 let limit = min(config.effectiveMaxLPCOrder(sampleRate: sampleRate), n - 1)
                 let last = mode == .ultra ? limit : min(limit, order + 8)
                 guard last > order else { continue }
@@ -517,31 +759,61 @@ public enum SubframeEncoder {
             coordDescentPasses = 1
             coordDescentTopK = 1
         case .max:
-            windows = ApodizationWindow.maxSet(blocksize: n)
-            perWindowOrders = 3
-            topKToEvaluate = 12
-            precisionRange = Array(max(5, defaultPrecision - 3)...15)
-            tryBothRounding = true
-            tryShiftBias = true
-            tryBurg = true
-            tryCovariance = true
-            irlsIterations = 6
-            irlsTopK = 2
-            coordDescentPasses = 2
-            coordDescentTopK = 2
+            if config.longStreamMode {
+                windows = ApodizationWindow.balancedSet()
+                perWindowOrders = 2
+                topKToEvaluate = 6
+                precisionRange = Array(max(8, defaultPrecision - 1)...15)
+                tryBothRounding = false
+                tryShiftBias = false
+                tryBurg = true
+                tryCovariance = true
+                irlsIterations = 3
+                irlsTopK = 1
+                coordDescentPasses = 1
+                coordDescentTopK = 1
+            } else {
+                windows = ApodizationWindow.maxSet(blocksize: n)
+                perWindowOrders = 3
+                topKToEvaluate = 12
+                precisionRange = Array(max(5, defaultPrecision - 3)...15)
+                tryBothRounding = true
+                tryShiftBias = true
+                tryBurg = true
+                tryCovariance = true
+                irlsIterations = 6
+                irlsTopK = 2
+                coordDescentPasses = 2
+                coordDescentTopK = 2
+            }
         case .ultra:
-            windows = ApodizationWindow.maxSet(blocksize: n)
-            perWindowOrders = 4
-            topKToEvaluate = 18
-            precisionRange = (n <= 1024) ? Array(5...15) : Array(max(6, defaultPrecision - 4)...15)
-            tryBothRounding = true
-            tryShiftBias = true
-            tryBurg = true
-            tryCovariance = true
-            irlsIterations = 7
-            irlsTopK = config.refineFinalModels ? 5 : 3
-            coordDescentPasses = 4
-            coordDescentTopK = 3
+            if config.longStreamMode {
+                windows = ApodizationWindow.balancedSet()
+                perWindowOrders = 2
+                topKToEvaluate = 8
+                precisionRange = (n <= 1024) ? Array(7...15) : Array(max(8, defaultPrecision - 1)...15)
+                tryBothRounding = false
+                tryShiftBias = false
+                tryBurg = true
+                tryCovariance = true
+                irlsIterations = 4
+                irlsTopK = 1
+                coordDescentPasses = 1
+                coordDescentTopK = 1
+            } else {
+                windows = ApodizationWindow.maxSet(blocksize: n)
+                perWindowOrders = 4
+                topKToEvaluate = 18
+                precisionRange = (n <= 1024) ? Array(5...15) : Array(max(6, defaultPrecision - 4)...15)
+                tryBothRounding = true
+                tryShiftBias = true
+                tryBurg = true
+                tryCovariance = true
+                irlsIterations = 7
+                irlsTopK = config.refineFinalModels ? 5 : 3
+                coordDescentPasses = 4
+                coordDescentTopK = 3
+            }
         }
 
         // Collect unbiased candidate LPC models: pick top `perWindowOrders` INSIDE each window
@@ -904,7 +1176,7 @@ public enum SubframeEncoder {
                 && advice.enableGradientRiceOptimization && advice.gradientSteps > 0
 
             i32.withUnsafeBufferPointer { sPtr in
-                for seed in topSeeds {
+                for (seedIdx, seed) in topSeeds.enumerated() {
                     let order = seed.qlp.order
                     let irlsOut = LPCSolver.irlsWithFactor(
                         samples: sPtr,
@@ -919,7 +1191,9 @@ public enum SubframeEncoder {
                     }
 
                     var allRefined = irlsOut.models
-                    if runMLGrad && !covarianceFactor.isEmpty && n >= 64 && order >= 2 && order <= covarianceModels.count {
+                    let runGradForSeed = runMLGrad && (!config.longStreamMode || seedIdx == 0)
+                    let gradSteps = config.longStreamMode ? min(14, advice.gradientSteps) : advice.gradientSteps
+                    if runGradForSeed && !covarianceFactor.isEmpty && n >= 64 && order >= 2 && order <= covarianceModels.count {
                         let gradSeed = irlsOut.models.last ?? seed.floatCoeffs
                         let gradOut = MLOptimizer.optimizeLPCForRiceEntropy(
                             samples: sPtr,
@@ -928,7 +1202,7 @@ public enum SubframeEncoder {
                             choleskyFactor: covarianceFactor,
                             maxPartitionOrder: maxPOrder,
                             allowEscape: allowEscape,
-                            steps: advice.gradientSteps,
+                            steps: gradSteps,
                             accelMode: fittingMode,
                             trackRiceCost: config.refineFinalModels
                         )
@@ -939,7 +1213,7 @@ public enum SubframeEncoder {
                     }
 
                     let basePrec = max(5, seed.qlp.precision)
-                    let precList: [Int] = (mode == .ultra)
+                    let precList: [Int] = (mode == .ultra && !config.longStreamMode)
                         ? Array(max(5, basePrec - 2)...min(15, basePrec + 2))
                         : Array(max(5, basePrec - 1)...min(15, basePrec + 1))
                     refinedBatch.append(contentsOf: expandQuantizedCandidates(
@@ -954,8 +1228,8 @@ public enum SubframeEncoder {
             // slight ridge damping reduces extreme tap magnitudes on ill-conditioned tonal blocks,
             // boosting QLP shift by +1..+2 bits for finer quantization precision.
             if (mode == .max || mode == .ultra) && !covarianceMatrixA.isEmpty {
-                let ridgeLevels: [Double] = (mode == .ultra) ? [1e-9, 1e-7, 1e-5, 1e-4] : [1e-7, 1e-5]
-                let ridgeSeeds = rankedModels().prefix(mode == .ultra ? 3 : 2)
+                let ridgeLevels: [Double] = (mode == .ultra && !config.longStreamMode) ? [1e-9, 1e-7, 1e-5, 1e-4] : [1e-7, 1e-5]
+                let ridgeSeeds = rankedModels().prefix((mode == .ultra && !config.longStreamMode) ? 3 : 1)
                 for seed in ridgeSeeds where seed.qlp.order >= 12 {
                     let ord = seed.qlp.order
                     let ridgeModels = LPCSolver.ridgeCovarianceModels(
@@ -965,12 +1239,14 @@ public enum SubframeEncoder {
                         relativeRidges: ridgeLevels
                     )
                     let basePrec = max(5, seed.qlp.precision)
-                    let precList = Array(max(5, basePrec - 2)...15)
+                    let precList = config.longStreamMode
+                        ? Array(max(6, basePrec - 1)...min(15, basePrec + 1))
+                        : Array(max(5, basePrec - 2)...15)
                     refinedBatch.append(contentsOf: expandQuantizedCandidates(
                         models: ridgeModels,
                         precisions: precList,
-                        bothRounding: true,
-                        shiftBias: true
+                        bothRounding: !config.longStreamMode,
+                        shiftBias: !config.longStreamMode
                     ))
                 }
             }
@@ -980,23 +1256,23 @@ public enum SubframeEncoder {
         // 6b. Multi-beam lattice quantization in BOTH L2 covariance metric AND Rice-Fisher metric,
         //     plus expanded zero-shift / low-shift exact integer search!
         if (mode == .max || mode == .ultra) && !covarianceFactor.isEmpty && n >= 64 && fitsInt32 {
-            let width = config.refineFinalModels ? 48 : (mode == .ultra ? 24 : 10)
-            let beamTopK = config.refineFinalModels ? 12 : (mode == .ultra ? 6 : 3)
-            let seeds = rankedModels().prefix(mode == .ultra ? 4 : 3)
+            let width = config.refineFinalModels ? 48 : (config.longStreamMode ? 8 : (mode == .ultra ? 24 : 10))
+            let beamTopK = config.refineFinalModels ? 12 : (config.longStreamMode ? 2 : (mode == .ultra ? 6 : 3))
+            let seeds = rankedModels().prefix(config.longStreamMode ? 1 : (mode == .ultra ? 4 : 3))
             var latticeBatch: [(qlp: QuantizedLPC, floatCoeffs: [Double])] = []
 
-            for seed in seeds {
+            for (seedIdx, seed) in seeds.enumerated() {
                 let order = seed.qlp.order
                 guard order <= covarianceModels.count else { continue }
-                let modelsForOrder: [[Double]] = (covarianceModels[order - 1] == seed.floatCoeffs)
+                let modelsForOrder: [[Double]] = (config.longStreamMode || covarianceModels[order - 1] == seed.floatCoeffs)
                     ? [seed.floatCoeffs]
                     : [covarianceModels[order - 1], seed.floatCoeffs]
 
                 for model in modelsForOrder {
                     guard let full = LPCSolver.quantize(coeffs: model, precision: 15) else { continue }
-                    var shifts = Array(max(0, full.shift - 3)...full.shift)
-                    if full.shift > 3 && (seed.totalBits < 7 * n || advice.prioritizeZeroShift) {
-                        for lowSh in (mode == .ultra ? [0, 1, 2, 3] : [0, 1, 2]) where !shifts.contains(lowSh) && lowSh < full.shift {
+                    var shifts = Array(max(0, full.shift - (config.longStreamMode ? 2 : 3))...full.shift)
+                    if full.shift > 3 && (seed.totalBits < 7 * n || (!config.longStreamMode && advice.prioritizeZeroShift)) {
+                        for lowSh in (mode == .ultra && !config.longStreamMode ? [0, 1, 2, 3] : [0, 1, 2]) where !shifts.contains(lowSh) && lowSh < full.shift {
                             shifts.append(lowSh)
                         }
                     }
@@ -1016,12 +1292,12 @@ public enum SubframeEncoder {
                 }
 
                 // Also quantize the best IRLS/ML-optimized model in its Rice-Fisher metric L_W!
-                if let fisherL = fisherFactorByOrder[order] {
+                if (!config.longStreamMode || seedIdx == 0), let fisherL = fisherFactorByOrder[order] {
                     let model = seed.floatCoeffs
                     if let full = LPCSolver.quantize(coeffs: model, precision: 15) {
-                        var fShifts = Array(max(0, full.shift - 2)...full.shift)
-                        if full.shift > 3 && (seed.totalBits < 7 * n || advice.prioritizeZeroShift) {
-                            for lowSh in (mode == .ultra ? [0, 1, 2, 3] : [0, 1, 2]) where !fShifts.contains(lowSh) && lowSh < full.shift {
+                        var fShifts = Array(max(0, full.shift - (config.longStreamMode ? 1 : 2))...full.shift)
+                        if full.shift > 3 && (seed.totalBits < 7 * n || (!config.longStreamMode && advice.prioritizeZeroShift)) {
+                            for lowSh in (mode == .ultra && !config.longStreamMode ? [0, 1, 2, 3] : [0, 1, 2]) where !fShifts.contains(lowSh) && lowSh < full.shift {
                                 fShifts.append(lowSh)
                             }
                         }
@@ -1045,9 +1321,12 @@ public enum SubframeEncoder {
             // Expanded zero-shift & low-shift (shift 0, 1, 2, 3) exact lattice search across ALL orders!
             // Half-integer (shift=1) and quarter-integer (shift=2) taps cut right-shift truncation bias
             // while storing coefficients in only 2..4 bits per tap.
-            if advice.prioritizeZeroShift || best.totalBits < 8 * n {
+            let runLowShiftSweep = config.longStreamMode
+                ? (best.totalBits < 7 * n)
+                : (advice.prioritizeZeroShift || best.totalBits < 8 * n)
+            if runLowShiftSweep {
                 let lowShiftOrders: [Int]
-                if mode == .ultra {
+                if mode == .ultra && !config.longStreamMode {
                     lowShiftOrders = Array(1...covarianceModels.count)
                 } else {
                     lowShiftOrders = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32]
@@ -1055,16 +1334,17 @@ public enum SubframeEncoder {
                 }
                 for ord in lowShiftOrders {
                     let model = covarianceModels[ord - 1]
-                    let zShifts: [Int] = config.refineFinalModels ? [0, 1, 2, 3, 4, 5] : (mode == .ultra)
-                        ? (ord <= 24 ? [0, 1, 2, 3] : [0, 1, 2])
-                        : [0, 1]
+                    let zShifts: [Int] = config.refineFinalModels ? [0, 1, 2, 3, 4, 5]
+                        : (mode == .ultra && !config.longStreamMode)
+                            ? (ord <= 24 ? [0, 1, 2, 3] : [0, 1, 2])
+                            : [0, 1]
                     for sh in zShifts {
                         let qList = LPCSolver.roundWithCovarianceTopK(
                             coeffs: model,
                             shift: sh,
                             factor: covarianceFactor,
-                            beamWidth: config.refineFinalModels ? 32 : ((mode == .ultra && ord <= 24) ? 12 : 8),
-                            topK: config.refineFinalModels ? 8 : ((mode == .ultra) ? 2 : 1)
+                            beamWidth: config.refineFinalModels ? 32 : ((mode == .ultra && !config.longStreamMode && ord <= 24) ? 12 : 8),
+                            topK: config.refineFinalModels ? 8 : ((mode == .ultra && !config.longStreamMode) ? 2 : 1)
                         )
                         for qlp in qList where evaluated.insert(qlp).inserted {
                             latticeBatch.append((qlp, model))
@@ -1127,7 +1407,7 @@ public enum SubframeEncoder {
                             maxPartitionOrder: maxPOrder,
                             allowEscape: allowEscape,
                             maxPasses: passesForSeed,
-                            enablePairwise: (mode == .max || mode == .ultra),
+                            enablePairwise: !config.longStreamMode && (mode == .max || mode == .ultra),
                             initialCost: initialResCost
                         )
                     }

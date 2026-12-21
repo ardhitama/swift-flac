@@ -439,11 +439,14 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
 
     /// Evaluates `candidates` on `samples` in parallel on the Metal GPU, returning exact
     /// bit-identical validity and Rice/Rice2 residual bit costs.
+    /// When `nonBlocking` is true, returns `nil` immediately if all GPU slots are busy so
+    /// caller threads stay active on SIMD CPU cores instead of blocking on `gpuSemaphore`.
     public func evaluateBatch(
         samples: [Int32],
         candidates: [BatchQLPCandidate],
         maxPartitionOrder: Int,
-        allowEscape: Bool
+        allowEscape: Bool,
+        nonBlocking: Bool = false
     ) -> [BatchQLPEvalResult]? {
         let n = samples.count
         let m = candidates.count
@@ -461,7 +464,8 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
                     samples: samples,
                     candidates: Array(candidates[offset..<end]),
                     maxPartitionOrder: maxPartitionOrder,
-                    allowEscape: allowEscape
+                    allowEscape: allowEscape,
+                    nonBlocking: nonBlocking
                 ) else { return nil }
                 all.append(contentsOf: part)
                 offset = end
@@ -473,7 +477,8 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
             samples: samples,
             candidates: candidates,
             maxPartitionOrder: maxPartitionOrder,
-            allowEscape: allowEscape
+            allowEscape: allowEscape,
+            nonBlocking: nonBlocking
         )
     }
 
@@ -481,9 +486,14 @@ public final class MetalQLPEvaluator: @unchecked Sendable {
         samples: [Int32],
         candidates: [BatchQLPCandidate],
         maxPartitionOrder: Int,
-        allowEscape: Bool
+        allowEscape: Bool,
+        nonBlocking: Bool = false
     ) -> [BatchQLPEvalResult]? {
-        gpuSemaphore.wait()
+        if nonBlocking {
+            guard gpuSemaphore.wait(timeout: .now()) == .success else { return nil }
+        } else {
+            gpuSemaphore.wait()
+        }
         defer { gpuSemaphore.signal() }
         let n = samples.count
         let m = candidates.count

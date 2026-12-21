@@ -433,7 +433,8 @@ public enum HardwareAccel {
                    samples: samples,
                    candidates: candidates,
                    maxPartitionOrder: maxPartitionOrder,
-                   allowEscape: allowEscape
+                   allowEscape: allowEscape,
+                   nonBlocking: mode == .auto
                )
             {
                 return gpuResults

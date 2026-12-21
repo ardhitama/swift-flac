@@ -169,7 +169,25 @@ do {
     }
 
     let metadataToPreserve = keepMetadata ? loaded.sourceMetadataBlocks : []
-    let (encoded, stats) = FLACEncoder.encode(audio: audio, config: config, metadataBlocks: metadataToPreserve)
+    let showLiveProgress = isatty(STDERR_FILENO) != 0 && audio.frameCount > 500_000
+    var progressHandler: (@Sendable (EncodeProgress) -> Void)? = nil
+    if showLiveProgress {
+        progressHandler = { (p: EncodeProgress) in
+            let pct = Int((p.fraction * 100.0).rounded())
+            let line = "\r\u{1B}[Kswift-flac: \(p.stage) \(pct)%"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+    }
+    let (encoded, stats) = try FLACEncoder.encode(
+        audio: audio,
+        config: config,
+        metadataBlocks: metadataToPreserve,
+        progress: progressHandler,
+        shouldCancel: nil
+    )
+    if showLiveProgress {
+        FileHandle.standardError.write(Data("\r\u{1B}[K".utf8))
+    }
 
     if verifyOutput {
         let decoded = try FLACDecoder.decode(data: encoded, verifyMD5: true)

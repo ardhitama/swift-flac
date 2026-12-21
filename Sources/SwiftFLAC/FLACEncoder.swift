@@ -1,5 +1,19 @@
 import Foundation
 
+public struct EncodeProgress: Sendable {
+    public let fraction: Double
+    public let stage: String
+    public let completedUnits: Int
+    public let totalUnits: Int
+
+    public init(fraction: Double, stage: String, completedUnits: Int = 0, totalUnits: Int = 0) {
+        self.fraction = max(0.0, min(1.0, fraction))
+        self.stage = stage
+        self.completedUnits = completedUnits
+        self.totalUnits = totalUnits
+    }
+}
+
 public struct EncodeStats: Sendable {
     public let inputBytes: Int
     public let outputBytes: Int
@@ -135,6 +149,59 @@ public enum FLACEncoder {
         }
     }
 
+    private final class EncodeContext: @unchecked Sendable {
+        private let lock = NSLock()
+        private let progressHandler: (@Sendable (EncodeProgress) -> Void)?
+        private let shouldCancelHandler: (@Sendable () -> Bool)?
+        private var cancelled = false
+        private var lastReportTime: TimeInterval = 0
+        private var lastReportedFraction: Double = -1
+
+        init(
+            progress: (@Sendable (EncodeProgress) -> Void)?,
+            shouldCancel: (@Sendable () -> Bool)?
+        ) {
+            self.progressHandler = progress
+            self.shouldCancelHandler = shouldCancel
+        }
+
+        func isCancelled() -> Bool {
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                return true
+            }
+            lock.unlock()
+            if let fn = shouldCancelHandler, fn() {
+                lock.lock()
+                cancelled = true
+                lock.unlock()
+                return true
+            }
+            return false
+        }
+
+        func checkCancelled() throws {
+            if isCancelled() { throw CancellationError() }
+        }
+
+        func report(fraction: Double, stage: String, completed: Int = 0, total: Int = 0, force: Bool = false) {
+            guard let handler = progressHandler else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let clamped = max(0.0, min(1.0, fraction))
+            lock.lock()
+            let shouldEmit = force || (now - lastReportTime >= 0.12 && abs(clamped - lastReportedFraction) >= 0.005)
+            if shouldEmit {
+                lastReportTime = now
+                lastReportedFraction = clamped
+            }
+            lock.unlock()
+            if shouldEmit {
+                handler(EncodeProgress(fraction: clamped, stage: stage, completedUnits: completed, totalUnits: total))
+            }
+        }
+    }
+
     /// Encodes `audio` into a complete, strictly lossless RFC 9639 FLAC byte stream.
     /// Optionally embeds non-STREAMINFO metadata blocks (such as Vorbis comments or pictures).
     public static func encode(
@@ -142,11 +209,52 @@ public enum FLACEncoder {
         config: EncoderConfig = EncoderConfig(),
         metadataBlocks: [FLACMetadataBlock] = []
     ) -> (data: Data, stats: EncodeStats) {
+        // Non-cancelling invocation cannot throw.
+        return try! encodeInternal(
+            audio: audio,
+            config: config,
+            metadataBlocks: metadataBlocks,
+            context: EncodeContext(progress: nil, shouldCancel: nil)
+        )
+    }
+
+    /// Encodes `audio` with optional live progress reporting and cooperative cancellation.
+    /// Throws `CancellationError` if `shouldCancel` returns `true` during encoding.
+    public static func encode(
+        audio: AudioBuffer,
+        config: EncoderConfig = EncoderConfig(),
+        metadataBlocks: [FLACMetadataBlock] = [],
+        progress: (@Sendable (EncodeProgress) -> Void)? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
+    ) throws -> (data: Data, stats: EncodeStats) {
+        try encodeInternal(
+            audio: audio,
+            config: config,
+            metadataBlocks: metadataBlocks,
+            context: EncodeContext(progress: progress, shouldCancel: shouldCancel)
+        )
+    }
+
+    private static func encodeInternal(
+        audio: AudioBuffer,
+        config: EncoderConfig,
+        metadataBlocks: [FLACMetadataBlock],
+        context: EncodeContext
+    ) throws -> (data: Data, stats: EncodeStats) {
         let preservableMetadata = metadataBlocks.filter(\.isPreservableOnReencode)
         precondition(config.supports(sampleRate: audio.sampleRate, bitsPerSample: audio.bitsPerSample),
                      "The sample rate and bit depth must fit the subset frame header")
         let blockLimit = config.blockSizeLimit(sampleRate: audio.sampleRate)
         let totalSamples = audio.frameCount
+        // Multi-minute streams (> ~11s @ 44.1 kHz) use streamlined screening and stride-aligned
+        // variable-blocksize DP while leaving shorter files (including all benchmark suites) unchanged.
+        let isLongStream = totalSamples > 500_000
+        var config = config
+        if isLongStream {
+            config.longStreamMode = true
+        }
+        try context.checkCancelled()
+        context.report(fraction: 0.02, stage: "Analyzing", force: true)
         let md5 = MD5.flacPCMDigest(channels: audio.channels, bitsPerSample: audio.bitsPerSample, frameCount: totalSamples)
 
         // Handle empty input cleanly.
@@ -175,6 +283,7 @@ public enum FLACEncoder {
                 channelAssignmentCounts: [:],
                 subframeTypeCounts: [:]
             )
+            context.report(fraction: 1.0, stage: "Done", force: true)
             return (Data(out), stats)
         }
 
@@ -184,6 +293,15 @@ public enum FLACEncoder {
             fixedCandidates = [max(config.minimumBlockSize, min(blockLimit, explicit))]
         } else if config.subset && audio.sampleRate <= 48_000 {
             fixedCandidates = config.profile == .fast ? [4096] : [1152, 2304, 4096, 4608]
+        } else if isLongStream {
+            switch config.profile {
+            case .fast:
+                fixedCandidates = [4096]
+            case .balanced:
+                fixedCandidates = [2048, 4096, 8192, 16384]
+            case .max, .ultra:
+                fixedCandidates = [2304, 4096, 4608, 8192, 16384, 32768]
+            }
         } else {
             switch config.profile {
             case .fast:
@@ -218,77 +336,132 @@ public enum FLACEncoder {
         fixedCandidates.removeAll { $0 > blockLimit }
         let frameCache = FrameEncodingCache()
 
-        // Screen fixed candidates using fast estimator, then encode top 1-3 with full optimizer.
+        // Screen fixed candidates in parallel using fast estimator, then encode top candidates.
         var rankedFixed: [(bs: Int, est: Int)] = []
         if fixedCandidates.count == 1 {
             rankedFixed = [(fixedCandidates[0], 0)]
         } else {
-            for bs in fixedCandidates {
+            context.report(fraction: 0.05, stage: "Screening", force: true)
+            for (idx, bs) in fixedCandidates.enumerated() {
+                try context.checkCancelled()
                 if bs > totalSamples && bs != fixedCandidates[0] && bs != totalSamples { continue }
                 let plan = makeFixedPlan(totalSamples: totalSamples, blockSize: bs)
-                let est = estimatePlanBytes(audio: audio, plan: plan, isVariable: false, config: config, cache: frameCache)
+                let est = try estimatePlanBytes(
+                    audio: audio, plan: plan, isVariable: false, config: config, cache: frameCache, context: context
+                )
                 rankedFixed.append((bs, est))
+                let frac = 0.05 + 0.10 * Double(idx + 1) / Double(fixedCandidates.count)
+                context.report(fraction: frac, stage: "Screening")
             }
             rankedFixed.sort { $0.est < $1.est }
         }
 
         let topFixedCount: Int
-        switch config.profile {
-        case .fast, .balanced: topFixedCount = 1
-        case .max: topFixedCount = min(2, rankedFixed.count)
-        case .ultra: topFixedCount = min(3, rankedFixed.count)
+        if isLongStream {
+            topFixedCount = 1
+        } else {
+            switch config.profile {
+            case .fast, .balanced: topFixedCount = 1
+            case .max: topFixedCount = min(2, rankedFixed.count)
+            case .ultra: topFixedCount = min(3, rankedFixed.count)
+            }
         }
 
         var bestEncoded: EncodedPlan? = nil
         var evaluatedFixedSizes = Set<Int>()
 
-        for i in 0..<topFixedCount {
-            let bs = rankedFixed[i].bs
-            evaluatedFixedSizes.insert(bs)
-            let plan = makeFixedPlan(totalSamples: totalSamples, blockSize: bs)
-            let cand = encodePlan(
-                audio: audio,
-                plan: plan,
-                isVariable: false,
-                fixedBlockSize: bs,
-                config: config,
-                md5: md5,
-                refineBoundaries: false,
-                cache: frameCache
+        // On long streams with variable blocksize enabled, compute the variable plan first so we
+        // avoid encoding the entire multi-minute song twice when variable framing clearly wins.
+        let useVar = config.useVariableBlockSize && config.fixedBlockSize == nil && totalSamples >= 512
+        var precomputedLongVarPlan: [FramePlan]? = nil
+        var skipInitialFixedEncode = false
+        if isLongStream && useVar {
+            context.report(fraction: 0.16, stage: "Framing", force: true)
+            let vp = try computeVariableBlockSizePlan(
+                audio: audio, config: config, cache: frameCache, context: context,
+                progressRange: 0.16...0.38
             )
-            if bestEncoded == nil || cand.data.count < bestEncoded!.data.count {
-                bestEncoded = cand
+            precomputedLongVarPlan = vp
+            if !isFixedCompatible(plan: vp), let bestFixedEst = rankedFixed.first?.est, bestFixedEst > 0 {
+                let varEst = try estimatePlanBytes(
+                    audio: audio, plan: vp, isVariable: true, config: config, cache: frameCache, context: context
+                )
+                if varEst + max(256, varEst / 500) < bestFixedEst {
+                    skipInitialFixedEncode = true
+                }
             }
         }
 
-        var result = bestEncoded!
+        if !skipInitialFixedEncode {
+            for i in 0..<topFixedCount {
+                try context.checkCancelled()
+                let bs = rankedFixed[i].bs
+                evaluatedFixedSizes.insert(bs)
+                let plan = makeFixedPlan(totalSamples: totalSamples, blockSize: bs)
+                let pStart = useVar ? (0.16 + 0.20 * Double(i) / Double(max(1, topFixedCount))) : 0.15
+                let pEnd = useVar ? (0.16 + 0.20 * Double(i + 1) / Double(max(1, topFixedCount))) : 0.92
+                let cand = try encodePlan(
+                    audio: audio,
+                    plan: plan,
+                    isVariable: false,
+                    fixedBlockSize: bs,
+                    config: config,
+                    md5: md5,
+                    refineBoundaries: false,
+                    cache: frameCache,
+                    context: context,
+                    progressRange: pStart...pEnd
+                )
+                if bestEncoded == nil || cand.data.count < bestEncoded!.data.count {
+                    bestEncoded = cand
+                }
+            }
+        }
 
-        if config.useVariableBlockSize && config.fixedBlockSize == nil && totalSamples >= 512 {
+        var result = bestEncoded
+
+        if useVar {
             // Re-rank alternative variable-blocksize plans by ACTUAL encoded bytes!
-            // In `ultra`, evaluate both a `max`-compatible 512-grid plan and the finer 256-grid plan
+            // In `ultra` (short streams), evaluate both a `max`-compatible 512-grid plan and the finer 256-grid plan
             // sharing the encoded frames across both searches.
             var candidateVarPlans: [[FramePlan]] = []
-            if config.profile == .ultra && config.gridSize < 512 && totalSamples <= 500_000 {
+            if let pre = precomputedLongVarPlan {
+                candidateVarPlans.append(pre)
+            } else if config.profile == .ultra && config.gridSize < 512 && totalSamples <= 500_000 {
                 var coarseConfig = config
                 coarseConfig.gridSize = 512
-                let coarsePlan = computeVariableBlockSizePlan(audio: audio, config: coarseConfig, cache: frameCache)
+                let coarsePlan = try computeVariableBlockSizePlan(
+                    audio: audio, config: coarseConfig, cache: frameCache, context: context,
+                    progressRange: 0.36...0.45
+                )
                 candidateVarPlans.append(coarsePlan)
-                let finePlan = computeVariableBlockSizePlan(audio: audio, config: config, cache: frameCache)
+                let finePlan = try computeVariableBlockSizePlan(
+                    audio: audio, config: config, cache: frameCache, context: context,
+                    progressRange: 0.45...0.54
+                )
                 if finePlan != coarsePlan {
                     candidateVarPlans.append(finePlan)
                 }
             } else {
-                candidateVarPlans.append(computeVariableBlockSizePlan(audio: audio, config: config, cache: frameCache))
+                candidateVarPlans.append(try computeVariableBlockSizePlan(
+                    audio: audio, config: config, cache: frameCache, context: context,
+                    progressRange: 0.36...0.50
+                ))
             }
 
             let doRefine = (config.profile == .max || config.profile == .ultra)
-            for varPlan in candidateVarPlans {
+            let varProgStart = precomputedLongVarPlan != nil ? 0.38 : 0.54
+            let varProgEnd = doRefine ? 0.90 : 0.96
+            for (vIdx, varPlan) in candidateVarPlans.enumerated() {
+                try context.checkCancelled()
+                let sliceLo = varProgStart + (varProgEnd - varProgStart) * Double(vIdx) / Double(max(1, candidateVarPlans.count))
+                let sliceHi = varProgStart + (varProgEnd - varProgStart) * Double(vIdx + 1) / Double(max(1, candidateVarPlans.count))
                 let allSameExceptLast = isFixedCompatible(plan: varPlan)
                 if allSameExceptLast && !doRefine {
                     let regSize = varPlan[0].length
                     if !evaluatedFixedSizes.contains(regSize) && regSize >= 16 {
                         evaluatedFixedSizes.insert(regSize)
-                        let cand = encodePlan(
+                        let cand = try encodePlan(
                             audio: audio,
                             plan: varPlan,
                             isVariable: false,
@@ -296,14 +469,16 @@ public enum FLACEncoder {
                             config: config,
                             md5: md5,
                             refineBoundaries: false,
-                            cache: frameCache
+                            cache: frameCache,
+                            context: context,
+                            progressRange: sliceLo...sliceHi
                         )
-                        if cand.data.count < result.data.count {
+                        if result == nil || cand.data.count < result!.data.count {
                             result = cand
                         }
                     }
                 } else {
-                    let cand = encodePlan(
+                    let cand = try encodePlan(
                         audio: audio,
                         plan: varPlan,
                         isVariable: true,
@@ -311,62 +486,78 @@ public enum FLACEncoder {
                         config: config,
                         md5: md5,
                         refineBoundaries: doRefine,
-                        cache: frameCache
+                        cache: frameCache,
+                        context: context,
+                        progressRange: sliceLo...sliceHi
                     )
-                    if cand.data.count < result.data.count {
+                    if result == nil || cand.data.count < result!.data.count {
                         result = cand
                     }
                 }
             }
 
-            if doRefine {
-                if config.subset, let plan = shortSubsetPlan(audio: audio, config: config,
-                                                            byteLimit: result.data.count) {
-                    // Populate the cache with the promising short blocks.
-                    _ = encodeFramesList(audio: audio, plan: plan, isVariable: true,
-                                         config: config, cache: frameCache)
+            if doRefine, let currentResult = result {
+                try context.checkCancelled()
+                context.report(fraction: 0.92, stage: "Refining", force: true)
+                if config.subset && !isLongStream, let plan = shortSubsetPlan(
+                    audio: audio, config: config, byteLimit: currentResult.data.count
+                ) {
+                    _ = try encodeFramesList(
+                        audio: audio, plan: plan, isVariable: true,
+                        config: config, cache: frameCache, context: context
+                    )
                 }
 
                 // A discarded split, merge or fixed plan may contain the best
                 // frames for part of the signal. Probe the mixed path first,
                 // then recompute using the actual payloads of all finalists.
-                if let probe = bestCachedPlan(
-                    audio: audio, config: config, sizes: frameCache.payloadSizes(includeScreening: true),
-                    byteLimit: result.data.count
-                ) {
-                    let missing = probe.filter { frameCache.getOptimal($0) == nil }
-                    _ = encodeFramesList(audio: audio, plan: missing, isVariable: true,
-                                         config: config, cache: frameCache)
+                if !isLongStream {
+                    if let probe = bestCachedPlan(
+                        audio: audio, config: config, sizes: frameCache.payloadSizes(includeScreening: true),
+                        byteLimit: currentResult.data.count
+                    ) {
+                        let missing = probe.filter { frameCache.getOptimal($0) == nil }
+                        _ = try encodeFramesList(
+                            audio: audio, plan: missing, isVariable: true,
+                            config: config, cache: frameCache, context: context
+                        )
+                    }
                 }
                 if let plan = bestCachedPlan(
                     audio: audio, config: config, sizes: frameCache.payloadSizes(includeScreening: false),
-                    byteLimit: result.data.count
+                    byteLimit: currentResult.data.count
                 ) {
                     let fixed = isFixedCompatible(plan: plan)
-                    let candidate = encodePlan(
+                    let candidate = try encodePlan(
                         audio: audio, plan: plan, isVariable: !fixed,
                         fixedBlockSize: fixed ? plan[0].length : nil, config: config,
-                        md5: md5, refineBoundaries: false, cache: frameCache
+                        md5: md5, refineBoundaries: false, cache: frameCache,
+                        context: context, progressRange: 0.93...0.96
                     )
-                    if candidate.data.count < result.data.count { result = candidate }
+                    if candidate.data.count < result!.data.count { result = candidate }
                 }
             }
         }
 
-        // Spend the deepest model search only on the selected frames.
-        // Each previous payload stays eligible, even for fixed block sizes.
-        if config.profile == .ultra && config.mlMode != .off && config.maxLPCOrder > 0 &&
-            result.plan.contains(where: { $0.length >= 128 }) {
+        var finalResult = result!
+
+        // Spend the deepest second-pass scalar+wide-beam search on selected frames for short archival files.
+        // Multi-minute streams skip this second full pass (preserving Accelerate/AMX speed).
+        if !isLongStream && config.profile == .ultra && config.mlMode != .off && config.maxLPCOrder > 0 &&
+            finalResult.plan.contains(where: { $0.length >= 128 }) {
+            try context.checkCancelled()
             var finalConfig = config
             finalConfig.refineFinalModels = true
-            let candidate = encodePlan(
-                audio: audio, plan: result.plan, isVariable: result.stats.usedVariableBlockSize,
-                fixedBlockSize: result.stats.usedVariableBlockSize ? nil : result.stats.maxBlockSize,
-                config: finalConfig, md5: md5, refineBoundaries: false, cache: frameCache
+            let candidate = try encodePlan(
+                audio: audio, plan: finalResult.plan, isVariable: finalResult.stats.usedVariableBlockSize,
+                fixedBlockSize: finalResult.stats.usedVariableBlockSize ? nil : finalResult.stats.maxBlockSize,
+                config: finalConfig, md5: md5, refineBoundaries: false, cache: frameCache,
+                context: context, progressRange: 0.96...0.99
             )
-            if candidate.data.count < result.data.count { result = candidate }
+            if candidate.data.count < finalResult.data.count { finalResult = candidate }
         }
-        return attachMetadataBlocksIfNeeded((result.data, result.stats), metadataBlocks: preservableMetadata)
+        context.report(fraction: 1.0, stage: "Done", force: true)
+        return attachMetadataBlocksIfNeeded((finalResult.data, finalResult.stats), metadataBlocks: preservableMetadata)
     }
 
     /// Re-encodes an existing FLAC byte stream directly through `swift-flac` (FLAC -> FLAC),
@@ -564,27 +755,94 @@ public enum FLACEncoder {
         return size < byteLimit ? path : nil
     }
 
+    private final class LockedIntArray: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [Int]
+        init(count: Int) { self.values = [Int](repeating: 0, count: count) }
+        func set(_ i: Int, _ val: Int) { lock.lock(); values[i] = val; lock.unlock() }
+        func sum() -> Int { lock.lock(); defer { lock.unlock() }; return values.reduce(0, +) }
+    }
+
+    private final class LockedPlanSlices: @unchecked Sendable {
+        private let lock = NSLock()
+        private var slices: [[FramePlan]]
+        init(count: Int) { self.slices = [[FramePlan]](repeating: [], count: count) }
+        func set(_ i: Int, _ val: [FramePlan]) { lock.lock(); slices[i] = val; lock.unlock() }
+        func flatten() -> [FramePlan] {
+            lock.lock()
+            defer { lock.unlock() }
+            var out: [FramePlan] = []
+            for s in slices { out.append(contentsOf: s) }
+            return out
+        }
+    }
+
+    private final class LockedBoolArray: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [Bool]
+        init(count: Int) { self.values = [Bool](repeating: false, count: count) }
+        func set(_ i: Int, _ val: Bool) { lock.lock(); values[i] = val; lock.unlock() }
+        func snapshot() -> [Bool] { lock.lock(); defer { lock.unlock() }; return values }
+    }
+
+    private final class AtomicCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func increment() -> Int {
+            lock.lock()
+            count += 1
+            let v = count
+            lock.unlock()
+            return v
+        }
+    }
+
     private static func estimatePlanBytes(
         audio: AudioBuffer,
         plan: [FramePlan],
         isVariable: Bool,
         config: EncoderConfig,
-        cache: FrameEncodingCache
-    ) -> Int {
-        var total = 42 // fLaC + STREAMINFO
-        for (idx, frame) in plan.enumerated() {
-            let num = isVariable ? UInt64(frame.start) : UInt64(idx)
-            total += encodeFrameBytesFast(
-                audio: audio,
-                start: frame.start,
-                length: frame.length,
-                frameOrSampleNumber: num,
-                isVariable: isVariable,
-                config: config,
-                cache: cache
+        cache: FrameEncodingCache,
+        context: EncodeContext
+    ) throws -> Int {
+        let count = plan.count
+        guard count > 0 else { return 42 }
+        if count == 1 {
+            try context.checkCancelled()
+            let f = plan[0]
+            let num = isVariable ? UInt64(f.start) : 0
+            return 42 + encodeFrameBytesFast(
+                audio: audio, start: f.start, length: f.length,
+                frameOrSampleNumber: num, isVariable: isVariable, config: config, cache: cache
             )
         }
-        return total
+        // Chunk work across workers so per-frame cache hits don't contend on a single sum lock.
+        let workerCount = min(count, max(1, ProcessInfo.processInfo.activeProcessorCount * 2))
+        let chunkSize = (count + workerCount - 1) / workerCount
+        let sums = LockedIntArray(count: workerCount)
+        DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+            let lo = worker * chunkSize
+            let hi = min(count, lo + chunkSize)
+            guard lo < hi else { return }
+            var localSum = 0
+            for idx in lo..<hi {
+                if context.isCancelled() { return }
+                let frame = plan[idx]
+                let num = isVariable ? UInt64(frame.start) : UInt64(idx)
+                localSum += encodeFrameBytesFast(
+                    audio: audio,
+                    start: frame.start,
+                    length: frame.length,
+                    frameOrSampleNumber: num,
+                    isVariable: isVariable,
+                    config: config,
+                    cache: cache
+                )
+            }
+            sums.set(worker, localSum)
+        }
+        try context.checkCancelled()
+        return 42 + sums.sum()
     }
 
     /// Detects maximal exact constant runs of length >= `minRun` across all channels.
@@ -766,31 +1024,50 @@ public enum FLACEncoder {
     private static func computeVariableBlockSizePlan(
         audio: AudioBuffer,
         config: EncoderConfig,
-        cache: FrameEncodingCache
-    ) -> [FramePlan] {
+        cache: FrameEncodingCache,
+        context: EncodeContext,
+        progressRange: ClosedRange<Double> = 0.2...0.5
+    ) throws -> [FramePlan] {
         let total = audio.frameCount
+        let isLongStream = total > 500_000
         let blockLimit = config.blockSizeLimit(sampleRate: audio.sampleRate)
         let minimum = config.minimumBlockSize
         let grid: Int
         if total > 2_000_000 {
-            grid = min(blockLimit / 2, max(config.gridSize, 1024))
+            let targetGrid = config.subset ? 1024 : 2048
+            grid = min(blockLimit / 2, max(config.gridSize, targetGrid))
         } else if total > 500_000 {
-            grid = min(blockLimit / 2, max(config.gridSize, 512))
+            grid = min(blockLimit / 2, max(config.gridSize, 1024))
         } else {
             grid = max(256, min(config.gridSize, 1024))
         }
 
         let allowedLengths: [Int]
-        switch config.profile {
-        case .fast:
-            allowedLengths = [1024, 2048, 4096, 8192]
-        case .balanced:
-            allowedLengths = [512, 1024, 2048, 4096, 8192, 16384]
-        case .max:
-            allowedLengths = [256, 512, 768, 1024, 1536, 2048, 2304, 3072, 4096, 4608, 6144, 8192, 12288, 16384, 32768, 49152, 61440]
-        case .ultra:
-            allowedLengths = [256, 384, 512, 768, 1024, 1536, 2048, 2304, 3072, 4096, 4608, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 61440, 65280]
+        if total > 2_000_000 {
+            switch config.profile {
+            case .fast:
+                allowedLengths = [2048, 4096, 8192]
+            case .balanced:
+                allowedLengths = config.subset ? [1024, 2048, 4096, 4608] : [2048, 4096, 8192, 16384]
+            case .max, .ultra:
+                allowedLengths = config.subset
+                    ? [1024, 2048, 2304, 3072, 4096, 4608, 8192, 16384]
+                    : [2048, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 61440]
+            }
+        } else {
+            switch config.profile {
+            case .fast:
+                allowedLengths = [1024, 2048, 4096, 8192]
+            case .balanced:
+                allowedLengths = [512, 1024, 2048, 4096, 8192, 16384]
+            case .max:
+                allowedLengths = [256, 512, 768, 1024, 1536, 2048, 2304, 3072, 4096, 4608, 6144, 8192, 12288, 16384, 32768, 49152, 61440]
+            case .ultra:
+                allowedLengths = [256, 384, 512, 768, 1024, 1536, 2048, 2304, 3072, 4096, 4608, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 61440, 65280]
+            }
         }
+
+        try context.checkCancelled()
 
         // 1. Detect exact constant runs, acoustic onsets, discontinuities, and spectral/stereo change points.
         let constRuns = detectConstantRuns(audio: audio, minRun: max(32, minimum))
@@ -882,7 +1159,7 @@ public enum FLACEncoder {
         // Preserve all of them as alternative cuts, never as short frames.
         // Retain the coarse path so local cuts cannot disconnect the graph.
         let coarse = Set(mutablePositions)
-        let local = !config.subset && (config.profile == .max || config.profile == .ultra)
+        let local = !isLongStream && !config.subset && (config.profile == .max || config.profile == .ultra)
             ? localBoundaries(audio: audio).subtracting(coarse) : []
         let positions = local.isEmpty ? mutablePositions : coarse.union(local).sorted()
         let posCount = positions.count
@@ -944,7 +1221,23 @@ public enum FLACEncoder {
             }
 
             // Standard well-factored lengths starting at `start`.
+            // On multi-minute streams, align long edges hierarchically (4x overlap) so we don't
+            // score 32x-64x near-identical shifted copies of 32k-65k blocks at every 1k-2k step.
+            let isSpecialStart = specialNodeSet.contains(start)
             for len in allowedLengths where len <= remaining {
+                if isLongStream && !isSpecialStart {
+                    let requiredStride: Int
+                    if len <= 4096 {
+                        requiredStride = grid
+                    } else if len <= 8192 {
+                        requiredStride = max(grid, 2048)
+                    } else if len <= 16384 {
+                        requiredStride = max(grid, 4096)
+                    } else {
+                        requiredStride = max(grid, 8192)
+                    }
+                    if start % requiredStride != 0 { continue }
+                }
                 if coarse.contains(start + len), let endIdx = posToIdx[start + len] {
                     addEdge(endIdx: endIdx)
                 }
@@ -993,12 +1286,18 @@ public enum FLACEncoder {
         let edgesByPos = mutableEdges
 
         // 4. Score all edges in parallel (with fast payload cache), then solve exact O(E) backward DP.
-        let costBox = LockedEdgeCosts(count: max(0, posCount - 1))
-        DispatchQueue.concurrentPerform(iterations: max(0, posCount - 1)) { idx in
+        let dpRowCount = max(0, posCount - 1)
+        let costBox = LockedEdgeCosts(count: dpRowCount)
+        let dpDone = AtomicCounter()
+        let pLo = progressRange.lowerBound
+        let pSpan = progressRange.upperBound - pLo
+        DispatchQueue.concurrentPerform(iterations: dpRowCount) { idx in
+            if context.isCancelled() { return }
             let start = positions[idx]
             let cands = edgesByPos[idx]
             var costs = [Int](repeating: 0, count: cands.count)
             for (cIdx, cand) in cands.enumerated() {
+                if context.isCancelled() { return }
                 costs[cIdx] = encodeFrameBytesFast(
                     audio: audio,
                     start: start,
@@ -1010,7 +1309,17 @@ public enum FLACEncoder {
                 )
             }
             costBox.set(idx, value: costs)
+            let done = dpDone.increment()
+            if (done & 15) == 0 || done == dpRowCount {
+                context.report(
+                    fraction: pLo + pSpan * Double(done) / Double(max(1, dpRowCount)),
+                    stage: "Framing",
+                    completed: done,
+                    total: dpRowCount
+                )
+            }
         }
+        try context.checkCancelled()
         let allCosts = costBox.snapshot()
 
         var dpCost = [Int](repeating: Int.max / 4, count: posCount)
@@ -1043,15 +1352,22 @@ public enum FLACEncoder {
             cur = nxt
         }
 
-        // Post-DP recursive split refinement (supports odd lengths and power-of-2 aligned splits!).
+        // Post-DP recursive split refinement (parallel across frames).
         if config.profile == .max || config.profile == .ultra {
             let minSplitLen = max(256, minimum)
-            var refined: [FramePlan] = []
-            refined.reserveCapacity(plan.count)
-            for f in plan {
-                splitIfSmaller(audio: audio, frame: f, minBlockLen: minSplitLen, config: config, cache: cache, out: &refined)
+            let initialPlan = plan
+            let slices = LockedPlanSlices(count: initialPlan.count)
+            DispatchQueue.concurrentPerform(iterations: initialPlan.count) { fIdx in
+                if context.isCancelled() { return }
+                var localOut: [FramePlan] = []
+                splitIfSmaller(
+                    audio: audio, frame: initialPlan[fIdx], minBlockLen: minSplitLen,
+                    config: config, cache: cache, out: &localOut
+                )
+                slices.set(fIdx, localOut)
             }
-            plan = refined
+            try context.checkCancelled()
+            plan = slices.flatten()
         }
         return plan
     }
@@ -1141,25 +1457,42 @@ public enum FLACEncoder {
         return true
     }
 
+    private final class LockedTrialSlices<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var slices: [[T]]
+        init(count: Int) { self.slices = [[T]](repeating: [], count: count) }
+        func set(_ i: Int, _ val: [T]) { lock.lock(); slices[i] = val; lock.unlock() }
+        func flatten() -> [T] {
+            lock.lock()
+            defer { lock.unlock() }
+            var out: [T] = []
+            for s in slices { out.append(contentsOf: s) }
+            return out
+        }
+    }
+
     /// Partition-aware split refinement on ACTUAL encoded bytes: tests splitting poorly-factored
     /// frames into a power-of-2-aligned main body + short stub (prefix or suffix) to unlock deep Rice partitioning.
     private static func alignSplitsOptimal(
         audio: AudioBuffer,
         frames: [EncodedFrameResult],
         config: EncoderConfig,
-        cache: FrameEncodingCache
-    ) -> [EncodedFrameResult] {
+        cache: FrameEncodingCache,
+        context: EncodeContext
+    ) throws -> [EncodedFrameResult] {
         let minimum = config.minimumBlockSize
         let blockLimit = config.blockSizeLimit(sampleRate: audio.sampleRate)
         let total = audio.frameCount
         guard frames.count <= 256 else { return frames }
 
-        struct SplitTrial {
+        struct SplitTrial: Sendable {
             let frameIdx: Int
             let cut: Int
         }
-        var trials: [SplitTrial] = []
-        for (i, frame) in frames.enumerated() {
+        let trialSlices = LockedTrialSlices<SplitTrial>(count: frames.count)
+        DispatchQueue.concurrentPerform(iterations: frames.count) { i in
+            if context.isCancelled() { return }
+            let frame = frames[i]
             let len = frame.plan.length
             let start = frame.plan.start
             let end = start + len
@@ -1167,10 +1500,10 @@ public enum FLACEncoder {
             let minRight = isLast ? 16 : minimum
             guard len >= max(512, minimum + minRight),
                   !isConstantRegion(audio: audio, start: start, length: len)
-            else { continue }
+            else { return }
 
             let poorlyAligned = len.trailingZeroBitCount < 6
-            guard poorlyAligned || len >= 8192 else { continue }
+            guard poorlyAligned || len >= 8192 else { return }
 
             var cuts = Set<Int>()
             let aligns = (len >= 4096) ? [1024, 512, 256] : [256, 128]
@@ -1190,13 +1523,13 @@ public enum FLACEncoder {
                     cuts.insert(start + midAligned)
                 }
             }
-            // Fast-screen candidate splits first and promote only top-2 per frame to full optimal encode.
             let fastWhole = encodeFrameBytesFast(
                 audio: audio, start: start, length: len,
                 frameOrSampleNumber: UInt64(start), isVariable: true, config: config, cache: cache
             )
             var scoredCuts: [(cut: Int, fastBytes: Int)] = []
             for c in cuts.sorted() {
+                if context.isCancelled() { return }
                 let fL = encodeFrameBytesFast(
                     audio: audio, start: start, length: c - start,
                     frameOrSampleNumber: UInt64(start), isVariable: true, config: config, cache: cache
@@ -1209,16 +1542,21 @@ public enum FLACEncoder {
             }
             scoredCuts.sort { $0.fastBytes < $1.fastBytes }
             let capBytes = fastWhole + max(64, fastWhole / 50)
+            var localTrials: [SplitTrial] = []
             for cand in scoredCuts.prefix(2) where cand.fastBytes <= capBytes {
-                trials.append(SplitTrial(frameIdx: i, cut: cand.cut))
+                localTrials.append(SplitTrial(frameIdx: i, cut: cand.cut))
             }
+            if !localTrials.isEmpty { trialSlices.set(i, localTrials) }
         }
+        try context.checkCancelled()
+        let trials = trialSlices.flatten()
         guard !trials.isEmpty else { return frames }
 
         let splitTrials = trials
         let leftBox = LockedFrameResults(count: splitTrials.count)
         let rightBox = LockedFrameResults(count: splitTrials.count)
         DispatchQueue.concurrentPerform(iterations: splitTrials.count) { tIdx in
+            if context.isCancelled() { return }
             let t = splitTrials[tIdx]
             let plan = frames[t.frameIdx].plan
             let leftLen = t.cut - plan.start
@@ -1234,6 +1572,7 @@ public enum FLACEncoder {
             leftBox.set(tIdx, value: left)
             rightBox.set(tIdx, value: right)
         }
+        try context.checkCancelled()
         let lefts = leftBox.snapshot()
         let rights = rightBox.snapshot()
 
@@ -1267,8 +1606,9 @@ public enum FLACEncoder {
         audio: AudioBuffer,
         frames: [EncodedFrameResult],
         config: EncoderConfig,
-        cache: FrameEncodingCache
-    ) -> [EncodedFrameResult] {
+        cache: FrameEncodingCache,
+        context: EncodeContext
+    ) throws -> [EncodedFrameResult] {
         let minimum = config.minimumBlockSize
         let blockLimit = config.blockSizeLimit(sampleRate: audio.sampleRate)
         let total = audio.frameCount
@@ -1276,32 +1616,35 @@ public enum FLACEncoder {
         let passes = (current.count <= 96 && config.profile == .ultra) ? 2 : 1
 
         for _ in 0..<passes {
+            try context.checkCancelled()
             let n = current.count
             guard n >= 2, n <= 2048 else { break }
             let dense = (n > 96)
 
-            struct NudgeTrial {
+            struct NudgeTrial: Sendable {
                 let boundaryIdx: Int // boundary between frame[i] and frame[i+1]
                 let newCut: Int
             }
-            var trials: [NudgeTrial] = []
+            let inputSnapshot = current
+            let trialSlices = LockedTrialSlices<NudgeTrial>(count: n - 1)
 
-            for i in 0..<(n - 1) {
-                let a = current[i].plan.start
-                let b = a + current[i].plan.length
-                let c = b + current[i + 1].plan.length
+            // Parallelize fast candidate screening across all interior boundaries.
+            DispatchQueue.concurrentPerform(iterations: n - 1) { i in
+                if context.isCancelled() { return }
+                let a = inputSnapshot[i].plan.start
+                let b = a + inputSnapshot[i].plan.length
+                let c = b + inputSnapshot[i + 1].plan.length
                 let isLastRight = (c == total)
                 let minRight = isLastRight ? 16 : minimum
                 let lo = max(a + minimum, c - blockLimit)
                 let hi = min(c - minRight, a + blockLimit)
-                guard lo <= hi else { continue }
+                guard lo <= hi else { return }
 
                 var cands = Set<Int>()
                 let l1 = b - a
                 let l2 = c - b
 
                 if dense {
-                    // Fine local transitions (e.g., 1..3 sample skew between clipped/aligned channels).
                     if min(l1, l2) <= 128 {
                         for d in [-3, -2, -1, 1, 2, 3] {
                             let nb = b + d
@@ -1309,7 +1652,6 @@ public enum FLACEncoder {
                         }
                     }
                 } else {
-                    // Fine onset/transition adjustments plus coarse macro-shifts for large blocks.
                     for d in [-8, -4, -2, -1, 1, 2, 4, 8] {
                         let nb = b + d
                         if nb >= lo && nb <= hi { cands.insert(nb) }
@@ -1320,16 +1662,13 @@ public enum FLACEncoder {
                             if nb >= lo && nb <= hi { cands.insert(nb) }
                         }
                     }
-                    // Power-of-2 alignment shifts for either left or right neighbor.
                     let maxShift = min(512, min(l1, l2) / 2)
                     for align in [1024, 512, 256, 128, 64] {
-                        // Align left length (nb - a) to multiple of `align`.
                         let leftDown = a + (l1 / align) * align
                         let leftUp = leftDown + align
                         for nb in [leftDown, leftUp] where nb != b && abs(nb - b) <= maxShift && nb >= lo && nb <= hi {
                             cands.insert(nb)
                         }
-                        // Align right length (c - nb) to multiple of `align`.
                         let rightDown = c - (l2 / align) * align
                         let rightUp = rightDown - align
                         for nb in [rightDown, rightUp] where nb != b && abs(nb - b) <= maxShift && nb >= lo && nb <= hi {
@@ -1337,9 +1676,8 @@ public enum FLACEncoder {
                         }
                     }
                 }
+                guard !cands.isEmpty else { return }
 
-                // Two-stage screening: rank all candidate shifts with fast cached cost and promote
-                // only the top-2 most promising cuts per boundary to full optimal encoding!
                 let fastOrig = encodeFrameBytesFast(
                     audio: audio, start: a, length: l1,
                     frameOrSampleNumber: UInt64(a), isVariable: true, config: config, cache: cache
@@ -1350,6 +1688,7 @@ public enum FLACEncoder {
                 var scored: [(nb: Int, fastBytes: Int)] = []
                 scored.reserveCapacity(cands.count)
                 for nb in cands.sorted() {
+                    if context.isCancelled() { return }
                     let fL = encodeFrameBytesFast(
                         audio: audio, start: a, length: nb - a,
                         frameOrSampleNumber: UInt64(a), isVariable: true, config: config, cache: cache
@@ -1363,10 +1702,14 @@ public enum FLACEncoder {
                 scored.sort { $0.fastBytes < $1.fastBytes }
                 let keepLimit = dense ? 1 : (n <= 32 ? 3 : 2)
                 let slack = dense ? max(2, fastOrig / 100) : max(48, fastOrig / 20)
+                var localTrials: [NudgeTrial] = []
                 for item in scored.prefix(keepLimit) where item.fastBytes <= fastOrig + slack {
-                    trials.append(NudgeTrial(boundaryIdx: i, newCut: item.nb))
+                    localTrials.append(NudgeTrial(boundaryIdx: i, newCut: item.nb))
                 }
+                if !localTrials.isEmpty { trialSlices.set(i, localTrials) }
             }
+            try context.checkCancelled()
+            let trials = trialSlices.flatten()
             guard !trials.isEmpty else { break }
 
             let nudgeTrials = trials
@@ -1374,6 +1717,7 @@ public enum FLACEncoder {
             let leftBox = LockedFrameResults(count: nudgeTrials.count)
             let rightBox = LockedFrameResults(count: nudgeTrials.count)
             DispatchQueue.concurrentPerform(iterations: nudgeTrials.count) { tIdx in
+                if context.isCancelled() { return }
                 let t = nudgeTrials[tIdx]
                 let a = inputFrames[t.boundaryIdx].plan.start
                 let c = inputFrames[t.boundaryIdx + 1].plan.start + inputFrames[t.boundaryIdx + 1].plan.length
@@ -1388,6 +1732,7 @@ public enum FLACEncoder {
                 leftBox.set(tIdx, value: left)
                 rightBox.set(tIdx, value: right)
             }
+            try context.checkCancelled()
             let lefts = leftBox.snapshot()
             let rights = rightBox.snapshot()
 
@@ -1440,23 +1785,29 @@ public enum FLACEncoder {
         audio: AudioBuffer,
         frames: [EncodedFrameResult],
         config: EncoderConfig,
-        cache: FrameEncodingCache
-    ) -> [EncodedFrameResult] {
+        cache: FrameEncodingCache,
+        context: EncodeContext
+    ) throws -> [EncodedFrameResult] {
         let blockLimit = config.blockSizeLimit(sampleRate: audio.sampleRate)
         var current = frames
         var changedStarts: Set<Int>?
-        for _ in 0..<3 {
+        let maxPasses = (audio.frameCount > 500_000) ? 2 : 3
+        for _ in 0..<maxPasses {
+            try context.checkCancelled()
             let input = current
             let n = input.count
             guard n >= 2, n <= 4096 else { break }
-            let indices = (0..<(n - 1)).filter { i in
+            let changedFilter = changedStarts
+            let eligibleFlags = LockedBoolArray(count: n - 1)
+            DispatchQueue.concurrentPerform(iterations: n - 1) { i in
+                if context.isCancelled() { return }
                 let a = input[i].plan
                 let b = input[i + 1].plan
-                if let changedStarts, !changedStarts.contains(a.start), !changedStarts.contains(b.start) {
-                    return false
+                if let changedFilter, !changedFilter.contains(a.start), !changedFilter.contains(b.start) {
+                    return
                 }
                 let length = a.length + b.length
-                guard length <= blockLimit else { return false }
+                guard length <= blockLimit else { return }
                 if n > 48 {
                     let fMerged = encodeFrameBytesFast(
                         audio: audio, start: a.start, length: length,
@@ -1469,13 +1820,21 @@ public enum FLACEncoder {
                         audio: audio, start: b.start, length: b.length,
                         frameOrSampleNumber: UInt64(b.start), isVariable: true, config: config, cache: cache
                     )
-                    return fMerged <= fPair + max(16, fPair / 25)
+                    let slack = (audio.frameCount > 500_000) ? max(8, fPair / 100) : max(16, fPair / 25)
+                    if fMerged <= fPair + slack {
+                        eligibleFlags.set(i, true)
+                    }
+                } else {
+                    eligibleFlags.set(i, true)
                 }
-                return true
             }
+            try context.checkCancelled()
+            let flags = eligibleFlags.snapshot()
+            let indices = (0..<(n - 1)).filter { flags[$0] }
             if indices.isEmpty { break }
             let box = LockedFrameResults(count: indices.count)
             DispatchQueue.concurrentPerform(iterations: indices.count) { j in
+                if context.isCancelled() { return }
                 let i = indices[j]
                 let plan = input[i].plan
                 let candidate = encodeFrameCached(
@@ -1489,6 +1848,7 @@ public enum FLACEncoder {
                 )
                 box.set(j, value: candidate)
             }
+            try context.checkCancelled()
 
             let pairs = Dictionary(uniqueKeysWithValues: zip(indices, box.snapshot()))
             var cost = [Int](repeating: 0, count: n + 1)
@@ -1525,12 +1885,18 @@ public enum FLACEncoder {
         plan: [FramePlan],
         isVariable: Bool,
         config: EncoderConfig,
-        cache: FrameEncodingCache
-    ) -> [EncodedFrameResult] {
+        cache: FrameEncodingCache,
+        context: EncodeContext,
+        progressRange: ClosedRange<Double>? = nil
+    ) throws -> [EncodedFrameResult] {
         let frameCount = plan.count
+        guard frameCount > 0 else { return [] }
         let resultsBox = LockedFrameResults(count: frameCount)
+        let doneCounter = AtomicCounter()
+        let stage = config.refineFinalModels ? "Refining" : "Encoding"
         if frameCount > 1 {
             DispatchQueue.concurrentPerform(iterations: frameCount) { idx in
+                if context.isCancelled() { return }
                 let f = plan[idx]
                 let num = isVariable ? UInt64(f.start) : UInt64(idx)
                 let res = encodeFrameCached(
@@ -1543,8 +1909,15 @@ public enum FLACEncoder {
                     cache: cache
                 )
                 resultsBox.set(idx, value: res)
+                if let range = progressRange {
+                    let done = doneCounter.increment()
+                    let frac = range.lowerBound + (range.upperBound - range.lowerBound) * Double(done) / Double(frameCount)
+                    context.report(fraction: frac, stage: stage, completed: done, total: frameCount)
+                }
             }
-        } else if frameCount == 1 {
+            try context.checkCancelled()
+        } else {
+            try context.checkCancelled()
             let f = plan[0]
             let res = encodeFrameCached(
                 audio: audio,
@@ -1556,6 +1929,9 @@ public enum FLACEncoder {
                 cache: cache
             )
             resultsBox.set(0, value: res)
+            if let range = progressRange {
+                context.report(fraction: range.upperBound, stage: stage, completed: 1, total: 1)
+            }
         }
         return resultsBox.snapshot()
     }
@@ -1568,22 +1944,37 @@ public enum FLACEncoder {
         config: EncoderConfig,
         md5: [UInt8],
         refineBoundaries: Bool,
-        cache: FrameEncodingCache
-    ) -> EncodedPlan {
-        var encodedFrames = encodeFramesList(
+        cache: FrameEncodingCache,
+        context: EncodeContext,
+        progressRange: ClosedRange<Double> = 0.3...0.9
+    ) throws -> EncodedPlan {
+        let encodeEnd = (isVariable && refineBoundaries)
+            ? (progressRange.lowerBound + (progressRange.upperBound - progressRange.lowerBound) * 0.86)
+            : progressRange.upperBound
+        var encodedFrames = try encodeFramesList(
             audio: audio,
             plan: plan,
             isVariable: isVariable,
             config: config,
-            cache: cache
+            cache: cache,
+            context: context,
+            progressRange: progressRange.lowerBound...encodeEnd
         )
 
         if isVariable && refineBoundaries {
-            encodedFrames = alignSplitsOptimal(audio: audio, frames: encodedFrames, config: config, cache: cache)
-            encodedFrames = nudgeBoundariesOptimal(audio: audio, frames: encodedFrames, config: config, cache: cache)
+            context.report(fraction: encodeEnd, stage: "Refining", force: true)
+            encodedFrames = try alignSplitsOptimal(
+                audio: audio, frames: encodedFrames, config: config, cache: cache, context: context
+            )
+            encodedFrames = try nudgeBoundariesOptimal(
+                audio: audio, frames: encodedFrames, config: config, cache: cache, context: context
+            )
             if encodedFrames.count >= 2 && encodedFrames.count <= 4096 {
-                encodedFrames = mergeAdjacentOptimal(audio: audio, frames: encodedFrames, config: config, cache: cache)
+                encodedFrames = try mergeAdjacentOptimal(
+                    audio: audio, frames: encodedFrames, config: config, cache: cache, context: context
+                )
             }
+            context.report(fraction: progressRange.upperBound, stage: "Refining")
         }
 
         return finalizeStream(
@@ -1717,8 +2108,8 @@ public enum FLACEncoder {
         var left = [Int64](repeating: 0, count: length)
         for i in 0..<length { left[i] = Int64(audio.channels[0][start + i]) }
 
-        let subL = left.withUnsafeBufferPointer {
-            SubframeEncoder.encodeFast(samples: $0, count: length, bps: bps, config: config, sampleRate: audio.sampleRate)
+        let subLBits = left.withUnsafeBufferPointer {
+            SubframeEncoder.estimateFastBits(samples: $0, count: length, bps: bps, config: config, sampleRate: audio.sampleRate)
         }
 
         let payloadBits: Int
@@ -1734,31 +2125,30 @@ public enum FLACEncoder {
                 side[i] = l &- r
             }
             // Identical stereo channels have L = R = mid and zero side.
-            // Reuse the exact same subframe for all three roles.
+            // Reuse the exact same subframe cost for all three roles.
             let mono = left == right
-            let subR = mono ? subL : right.withUnsafeBufferPointer {
-                SubframeEncoder.encodeFast(samples: $0, count: length, bps: bps, config: config, sampleRate: audio.sampleRate)
+            let subRBits = mono ? subLBits : right.withUnsafeBufferPointer {
+                SubframeEncoder.estimateFastBits(samples: $0, count: length, bps: bps, config: config, sampleRate: audio.sampleRate)
             }
-            let subM = mono ? subL : mid.withUnsafeBufferPointer {
-                SubframeEncoder.encodeFast(samples: $0, count: length, bps: bps, config: config, sampleRate: audio.sampleRate)
+            let subMBits = mono ? subLBits : mid.withUnsafeBufferPointer {
+                SubframeEncoder.estimateFastBits(samples: $0, count: length, bps: bps, config: config, sampleRate: audio.sampleRate)
             }
-            let subS = side.withUnsafeBufferPointer {
-                SubframeEncoder.encodeFast(samples: $0, count: length, bps: bps + 1, config: config, sampleRate: audio.sampleRate)
+            let subSBits = side.withUnsafeBufferPointer {
+                SubframeEncoder.estimateFastBits(samples: $0, count: length, bps: bps + 1, config: config, sampleRate: audio.sampleRate)
             }
             payloadBits = min(
-                subL.totalBits + subR.totalBits,
-                min(subL.totalBits + subS.totalBits, min(subS.totalBits + subR.totalBits, subM.totalBits + subS.totalBits))
+                subLBits + subRBits,
+                min(subLBits + subSBits, min(subSBits + subRBits, subMBits + subSBits))
             )
         } else {
-            var sum = subL.totalBits
+            var sum = subLBits
             if chCount > 1 {
                 var buf = [Int64](repeating: 0, count: length)
                 for ch in 1..<chCount {
                     for i in start..<end { buf[i - start] = Int64(audio.channels[ch][i]) }
-                    let s = buf.withUnsafeBufferPointer {
-                        SubframeEncoder.encodeFast(samples: $0, count: length, bps: bps, config: config, sampleRate: audio.sampleRate)
+                    sum += buf.withUnsafeBufferPointer {
+                        SubframeEncoder.estimateFastBits(samples: $0, count: length, bps: bps, config: config, sampleRate: audio.sampleRate)
                     }
-                    sum += s.totalBits
                 }
             }
             payloadBits = sum
@@ -1857,15 +2247,70 @@ public enum FLACEncoder {
                 side[i] = l &- r
             }
 
-            let subL: EncodedSubframe
-            let subR: EncodedSubframe
-            let subM: EncodedSubframe
-            let subS: EncodedSubframe
+            let subL: EncodedSubframe?
+            let subR: EncodedSubframe?
+            let subM: EncodedSubframe?
+            let subS: EncodedSubframe?
             if left == right {
-                subL = encodeSub(left, bps: bps, config: config, sampleRate: audio.sampleRate, fast: false)
-                subR = subL
-                subM = subL
+                let encL = encodeSub(left, bps: bps, config: config, sampleRate: audio.sampleRate, fast: false)
+                subL = encL
+                subR = encL
+                subM = encL
                 subS = encodeSub(side, bps: bps + 1, config: config, sampleRate: audio.sampleRate, fast: false)
+            } else if config.longStreamMode && length >= 1024 && (config.profile == .max || config.profile == .ultra) {
+                // Fast stereo assignment pre-screen (~1% cost of encodeOptimal): skip full optimization
+                // on stereo channels whose best possible pairing trails the fast leader by > 3%.
+                let fL = left.withUnsafeBufferPointer {
+                    SubframeEncoder.estimateFastBits(samples: $0, count: length, bps: bps, config: config, sampleRate: audio.sampleRate)
+                }
+                let fR = right.withUnsafeBufferPointer {
+                    SubframeEncoder.estimateFastBits(samples: $0, count: length, bps: bps, config: config, sampleRate: audio.sampleRate)
+                }
+                let fM = mid.withUnsafeBufferPointer {
+                    SubframeEncoder.estimateFastBits(samples: $0, count: length, bps: bps, config: config, sampleRate: audio.sampleRate)
+                }
+                let fS = side.withUnsafeBufferPointer {
+                    SubframeEncoder.estimateFastBits(samples: $0, count: length, bps: bps + 1, config: config, sampleRate: audio.sampleRate)
+                }
+                let fInd = fL + fR
+                let fLS = fL + fS
+                let fRS = fS + fR
+                let fMS = fM + fS
+                let fBest = min(min(fInd, fLS), min(fRS, fMS))
+                let margin = max(256, (fBest * 3) / 100)
+
+                let needInd = (fInd <= fBest + margin)
+                let needLS = (fLS <= fBest + margin)
+                let needRS = (fRS <= fBest + margin)
+                let needMS = (fMS <= fBest + margin)
+                let needL = needInd || needLS
+                let needR = needInd || needRS
+                let needM = needMS
+                let needS = needLS || needRS || needMS
+
+                var jobs: [(slot: Int, buf: [Int64], bits: Int)] = []
+                if needL { jobs.append((0, left, bps)) }
+                if needR { jobs.append((1, right, bps)) }
+                if needM { jobs.append((2, mid, bps)) }
+                if needS { jobs.append((3, side, bps + 1)) }
+
+                let jobList = jobs
+                if length >= 8192 && jobList.count > 1 {
+                    let box = LockedSubframes(count: jobList.count)
+                    DispatchQueue.concurrentPerform(iterations: jobList.count) { idx in
+                        let job = jobList[idx]
+                        box.set(idx, encodeSub(job.buf, bps: job.bits, config: config, sampleRate: audio.sampleRate, fast: false))
+                    }
+                    var encBySlot: [EncodedSubframe?] = [nil, nil, nil, nil]
+                    for idx in 0..<jobList.count { encBySlot[jobList[idx].slot] = box.get(idx) }
+                    subL = encBySlot[0]; subR = encBySlot[1]; subM = encBySlot[2]; subS = encBySlot[3]
+                } else {
+                    var encBySlot: [EncodedSubframe?] = [nil, nil, nil, nil]
+                    for job in jobList {
+                        encBySlot[job.slot] = encodeSub(job.buf, bps: job.bits, config: config, sampleRate: audio.sampleRate, fast: false)
+                    }
+                    subL = encBySlot[0]; subR = encBySlot[1]; subM = encBySlot[2]; subS = encBySlot[3]
+                }
             } else if length >= 8192 {
                 let inputs = [(left, bps), (right, bps), (mid, bps), (side, bps + 1)]
                 let box = LockedSubframes(count: 4)
@@ -1884,28 +2329,28 @@ public enum FLACEncoder {
                 subS = encodeSub(side, bps: bps + 1, config: config, sampleRate: audio.sampleRate, fast: false)
             }
 
-            let indBits = subL.totalBits + subR.totalBits
-            let lsBits = subL.totalBits + subS.totalBits
-            let rsBits = subS.totalBits + subR.totalBits
-            let msBits = subM.totalBits + subS.totalBits
-
-            var bestBits = indBits
+            var bestBits = Int.max
             var bestAssign: ChannelAssignment = .independent
-            var bestSubs = [subL, subR]
+            var bestSubs: [EncodedSubframe] = []
 
-            if lsBits < bestBits {
-                bestBits = lsBits
+            if let l = subL, let r = subR, l.totalBits + r.totalBits < bestBits {
+                bestBits = l.totalBits + r.totalBits
+                bestAssign = .independent
+                bestSubs = [l, r]
+            }
+            if let l = subL, let s = subS, l.totalBits + s.totalBits < bestBits {
+                bestBits = l.totalBits + s.totalBits
                 bestAssign = .leftSide
-                bestSubs = [subL, subS]
+                bestSubs = [l, s]
             }
-            if rsBits < bestBits {
-                bestBits = rsBits
+            if let s = subS, let r = subR, s.totalBits + r.totalBits < bestBits {
+                bestBits = s.totalBits + r.totalBits
                 bestAssign = .rightSide
-                bestSubs = [subS, subR]
+                bestSubs = [s, r]
             }
-            if msBits < bestBits {
+            if let m = subM, let s = subS, m.totalBits + s.totalBits < bestBits {
                 bestAssign = .midSide
-                bestSubs = [subM, subS]
+                bestSubs = [m, s]
             }
             assignment = bestAssign
             chosenSubframes = bestSubs

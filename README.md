@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo_dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo.png">
+    <img alt="SwiftFLAC" src="assets/logo.png" width="128" height="128">
+  </picture>
+</p>
+
 # swift-flac
 
 **A strictly lossless RFC 9639 FLAC encoder, decoder, and native macOS SwiftUI app written in Swift — with Apple Silicon hardware acceleration (Accelerate/AMX, NEON SIMD, Metal GPU) and differentiable Rice-entropy optimization.**
@@ -79,7 +87,7 @@ The [earlier benchmark chart](assets/proof_benchmark.png) records the previous e
 
 ### Install via Homebrew (macOS Apple Silicon)
 
-Installs both **`SwiftFLAC.app`** and the **`swift-flac`** CLI:
+Installs both **`SwiftFLAC.app`** (Developer ID signed, Apple notarized, stapled, and GitHub build-provenance attested, with native macOS Icon Composer Liquid Glass icon) and the **`swift-flac`** CLI:
 
 ```bash
 brew trust --tap ardhitama/tap
@@ -209,7 +217,7 @@ Copyright (C) 2026 Ardhitama.
 
 `swift-flac` is **dual-licensed**:
 
-1. **Open Source — GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**: See [LICENSE](LICENSE) for the full terms. Any copying, modification, redistribution, incorporation into derivative works, or deployment as a network / cloud / SaaS service must comply with AGPLv3 and make complete corresponding source code available under AGPLv3.
+1. **Open Source — GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**: See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full terms (including AGPLv3 §7(c)/(e) trademark terms for the SwiftFLAC name and icon). Any copying, modification, redistribution, incorporation into derivative works, or deployment as a network / cloud / SaaS service must comply with AGPLv3 and make complete corresponding source code available under AGPLv3.
 2. **Commercial License**: Available separately from Ardhitama for closed-source / proprietary applications, commercial cloud services without AGPLv3 source disclosure, or licensed commercial datasets. Contact via [github.com/ardhitama](https://github.com/ardhitama).
 
 **AI Training & Text/Data Mining (TDM) Opt-Out Notice:** To the fullest extent permitted by applicable law — including Article 4(3) of EU Directive 2019/790 (DSM Directive) — the copyright holder expressly reserves all rights against automated scraping, text and data mining (TDM), and training, fine-tuning, or evaluating machine learning / AI models on this repository without prior written permission. (The open-source license grant in [LICENSE](LICENSE) remains the unmodified GNU AGPLv3.)

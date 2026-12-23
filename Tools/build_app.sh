@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="SwiftFLAC"
-VERSION="${VERSION:-1.0.3}"
+VERSION="${VERSION:-1.0.4}"
 BUILD_DIR="$ROOT/.build/release"
 APP_BUNDLE="${APP_OUTPUT:-$ROOT/.build/${APP_NAME}.app}"
 ICON_BUNDLE="$ROOT/Resources/${APP_NAME}.icon"

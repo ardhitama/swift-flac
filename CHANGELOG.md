@@ -2,6 +2,18 @@
 
 All notable changes to SwiftFLAC are documented in this file.
 
+## [1.0.4] - 2026-12-23
+
+### Improved
+- **Frame boundary search** (`FLACEncoder.swift`): `max` and `ultra` now finish by moving the boundaries of the best path in steps from 2,048 samples down to 1. Moved frames are screened, their estimates are corrected with the actual sizes of encoded frames, and only frames on the resulting shortest path are encoded. It replaces the single probe of cached frames and also runs on streams over 500,000 samples. Compared with `v1.0.3` on an Apple M4 Pro, with no file larger in any set:
+  - 18 of the 22 benchmark files (the other four were not available): 488,443 to **487,902 B** in `ultra` and 541,235 to **539,691 B** in `ultra --subset`.
+  - Ten 12-second music clips: 12,736,182 to **12,734,542 B** in `ultra` and 12,831,079 to **12,829,582 B** in `ultra --subset`, the latter with 39% less CPU time.
+  - The 3m20s CD track: 25,976,359 to **25,972,478 B** in `ultra`, with 18% less CPU time (5,042 to 4,126 s), and 26,114,018 to **26,110,283 B** in `ultra --subset`.
+- **Faster exact kernels with byte-identical output** (`RiceCoding.swift`, `LPC.swift`): the Rice search reads the residuals twice instead of once per partition order, and LPC residuals use 32-bit lanes when every prediction sum fits and unrolled widening multiplies otherwise. They cut CPU time by about 45% on a 12-second music clip before the new search is added.
+
+### Added
+- Tests for the Rice search on uneven blocks, LPC residuals around the 32-bit limit, and the boundary search on a subset sweep (22 tests).
+
 ## [1.0.3] - 2026-12-22
 
 ### Added

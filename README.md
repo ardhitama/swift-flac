@@ -45,9 +45,9 @@ Real audio isn't polite enough to stay stationary. This composite wave transitio
 
 ## Compression benchmark
 
-The same 22 WAV files contain 6,208,744 bytes of integer PCM. They include eight synthetic signals and 14 macOS system sounds. On an Apple M4 Pro, the default ML and automatic hardware settings produced the following results.
+The same 22 WAV files contain 6,208,744 bytes of integer PCM. They include eight synthetic signals and 14 macOS system sounds. On an Apple M4 Pro, the default ML and automatic hardware settings produced the following results. The 22-file figures are from `v1.0.3`; on the 18 of these files measured again, `v1.0.4` saves another 541 bytes in `ultra` and 1,544 in `ultra --subset` ([CHANGELOG.md](CHANGELOG.md)).
 
-| Profile | `v1.0.2` | `v1.0.3` (Current) | Bytes saved |
+| Profile | `v1.0.2` | `v1.0.3` | Bytes saved |
 | --- | ---: | ---: | ---: |
 | `ultra` | 1,009,056 | **1,009,009** | 47 |
 | `ultra --subset` | 1,085,673 | **1,084,781** | 892 |
@@ -67,16 +67,16 @@ The default profile used **20.71% fewer bytes** than `flac -8` and **9.88% fewer
 | 14 macOS sounds | 338,285 | 312,600 | 296,350 | **278,540** | -17.66% |
 | **Total** | 1,272,582 | 1,119,668 | 1,084,781 | **1,009,009** | -20.71% |
 
-On a full-length 3m20s 16-bit/44.1 kHz commercial CD track (`8,837,640` stereo frames, `35,350,560 B` PCM, `26,831,982 B` ALAC):
+On a full-length 3m20s 16-bit/44.1 kHz commercial CD track (`8,837,640` stereo frames, `35,350,560 B` PCM, `26,831,982 B` ALAC), with `v1.0.4`:
 
 | Encoder | Size | vs ALAC | vs `flac -8` | vs `flac --lax` |
 | --- | ---: | ---: | ---: | ---: |
 | `flac -8` | 26,302,640 B | -1.97% | — | +0.50% |
 | `flac --lax` (`-8 -e -p -l 32 -r 15 --lax`) | 26,170,986 B | -2.46% | -0.50% | — |
-| `swift-flac ultra --subset` (Core Audio verified) | **26,114,018 B** | **-2.68%** | **-0.72%** | **-0.22%** |
-| `swift-flac ultra` (default) | **25,976,359 B** | **-3.19%** | **-1.24%** | **-0.74%** |
+| `swift-flac ultra --subset` (Core Audio verified) | **26,110,283 B** | **-2.69%** | **-0.73%** | **-0.23%** |
+| `swift-flac ultra` (default) | **25,972,478 B** | **-3.20%** | **-1.26%** | **-0.76%** |
 
-Reference sizes use `flac` (`59fa340`) with `-8 --no-padding` and `-8 -e -p -l 32 -r 15 --lax --no-padding`. Every Swift output passed native verification and `flac -t`. Decoding with `flac -d` and FFmpeg 9.0 reproduced every PCM sample. All subset streams (including the full 3m20s track) also passed Apple Core Audio (`afconvert`) bit-exact PCM verification.
+Reference sizes use `flac` (`59fa340`) with `-8 --no-padding` and `-8 -e -p -l 32 -r 15 --lax --no-padding`. Every Swift output passed native verification and `flac -t`. Decoding with `flac -d` and FFmpeg 9.0 reproduced every PCM sample. All subset streams (including the full 3m20s track) also passed Apple Core Audio (`afconvert`) bit-exact PCM verification. The `v1.0.4` streams of the full track were checked with `flac -t`, `flac -d` and, for `--subset`, Core Audio, but not with FFmpeg.
 
 ![Archival Compression & FLAC -> FLAC Benchmark](assets/proof_benchmark.png)
 
@@ -183,14 +183,14 @@ assert(decoded.md5Verified && decoded.audio.channels == loaded.audio.channels)
 
 - **Apple Silicon Hardware Acceleration** ([HardwareAcceleration.swift](Sources/SwiftFLAC/HardwareAcceleration.swift), [MetalAccelerator.swift](Sources/SwiftFLAC/MetalAccelerator.swift)):
   - **Accelerate / AMX:** cached apodization windows, `vDSP_vmulD` / `vDSP_dotprD` autocorrelation, `vDSP_convD` residuals, and L1-tiled `cblas_dsyrk` / `cblas_dgemv` weighted normal equations.
-  - **NEON SIMD:** `SIMD4<Int64>` exact integer LPC residuals and `SIMD4<Int32>` / `SIMD4<UInt32>` partitioned Rice/Rice2 scoring.
+  - **NEON SIMD:** exact integer LPC residuals in 32-bit lanes when every prediction sum fits, and in widening 64-bit lanes otherwise, plus `SIMD4<Int32>` / `SIMD4<UInt32>` partitioned Rice/Rice2 scoring.
   - Metal computes integer LPC residuals and exact Rice/Rice2 bit costs using a 4-slot pooled unified-memory buffer ring (zero per-dispatch `MTLBuffer` allocations). A 256-thread group shares the work for up to four partitions. Larger partition counts use a SIMD group per partition, or one lane per short partition. For identical quantized coefficients, the tests compare GPU cost and validity with the CPU. Floating-point model fitting can select different predictors across backends.
 - **Differentiable & ML LPC Optimization** ([MLOptimizer.swift](Sources/SwiftFLAC/MLOptimizer.swift)):
   - **Cholesky-whitened Quasi-Newton L-BFGS & Adam:** transforms LPC coordinates via $z = L^T a$ (dropping condition number from $10^{11}$ to $1$) to directly minimize the smooth geometric-mean partitioned-Rice / escape negative log-likelihood (with Armijo backtracking line search), returning a converged Rice-Fisher normal system $(A_W, b_W, L_W)$ for Fisher-metric Box-QP and lattice quantization.
   - **`O(1)` Prefix-Sum GLR & Spectral/Stereo Change-Point Detection:** exact multi-channel biased-autocorrelation prefix sums compute multi-scale Generalized Likelihood Ratio bit-gain peaks at 32-sample resolution across `L, R, M, S`, feeding phase-locked power-of-2 partner nodes into variable-blocksize DP.
   - **Pluggable `MLAdvisor` Protocol:** built-in statistical `AdaptiveMLAdvisor` plus `CoreMLAdvisor` for custom `.mlmodelc` / `.mlpackage` models running on ANE/GPU/CPU.
 - **Multi-Plan Segmentation & Exact Quantization** ([FLACEncoder.swift](Sources/SwiftFLAC/FLACEncoder.swift), [LPC.swift](Sources/SwiftFLAC/LPC.swift), [SubframeEncoder.swift](Sources/SwiftFLAC/SubframeEncoder.swift)):
-  - `max` and `ultra` combine multi-grid DP, interior split scanning, **coupled phase-slide boundary shifting** (sliding both endpoints of a frame together to lock its Rice partition comb onto musical beat/transient phase without sacrificing `trailingZeroBitCount`), multi-scale boundary nudging, adjacent merging, and global shortest-path DAG recombination across all cached subframes.
+  - `max` and `ultra` combine multi-grid DP, interior split scanning, **coupled phase-slide boundary shifting** (sliding both endpoints of a frame together to lock its Rice partition comb onto musical beat/transient phase without sacrificing `trailingZeroBitCount`), multi-scale boundary nudging, adjacent merging, and global shortest-path DAG recombination across all cached subframes. A final search moves the boundaries of the best path in steps from 2,048 samples down to 1 and encodes only the frames that a corrected size estimate puts on the shortest path.
   - **Rate-Distortion Precision, Box-Constrained QP & Box-Lattice Quantization:** computes closed-form optimal QLP precision $p^* \approx \frac{1}{2}\log_2(n G / 12)$, searches the full legal `2...15`-bit range, and solves exact convex box-constrained least squares $\min_{a \in [L, U]^p} \frac{1}{2} a^T A_W a - b_W^T a$ inside `[-2^{P-1}, 2^{P-1}-1]` before running box-constrained Cholesky/Fisher beam search so higher QLP shifts (+1..+2 bits tap resolution) are unlocked at zero extra header cost.
   - Combines windowed autocorrelation (including 4-part `punchoutTukey` windows), Burg, exact single-pass Cholesky covariance, Tikhonov-regularized covariance, exact partitioned Rice-EM & geometric-mean 128-sample IRLS, pitch-lag non-adjacent pair & Nyquist-preserving triple coordinate descent, half-LSB shift trials, and backward order truncation.
 - **Pure-Swift RFC 9639 Decoder** ([FLACDecoder.swift](Sources/SwiftFLAC/FLACDecoder.swift)):

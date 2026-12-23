@@ -117,32 +117,7 @@ public enum RiceCoder {
                                               maxAllowedOrder: maxPartitionOrder)
         let lo = max(0, min(maxOrder, centerOrder - 1))
         let hi = max(0, min(maxOrder, centerOrder + 1))
-        let base = residuals.baseAddress!
-        var bestBits = Int.max
-
-        @inline(__always)
-        func evalOrder(_ order: Int) {
-            let count = 1 << order
-            let width = blocksize >> order
-            if 6 + count * 4 + (count - 1) * min(5, width) >= bestBits { return }
-            var short = 6
-            var long = 6
-            var start = 0
-            for p in 0..<count {
-                let end = (p + 1) * width - predictorOrder
-                let costs = partition(base + start, end - start, allowEscape)
-                short += costs.short.bitCost
-                long += costs.long.bitCost
-                if short >= bestBits && long >= bestBits { return }
-                start = end
-            }
-            if short < bestBits { bestBits = short }
-            if long < bestBits { bestBits = long }
-        }
-
-        if lo > 0 { evalOrder(0) }
-        for order in lo...hi { evalOrder(order) }
-        return bestBits
+        return scan(residuals.baseAddress!, blocksize, predictorOrder, lo, hi, allowEscape).bits
     }
 
     private static func search(
@@ -152,28 +127,115 @@ public enum RiceCoder {
         precondition(blocksize > predictorOrder && residuals.count >= blocksize - predictorOrder)
         let maxOrder = maxValidPartitionOrder(blocksize: blocksize, predictorOrder: predictorOrder,
                                               maxAllowedOrder: limit)
-        var best = (bits: Int.max, order: 0, rice2: false)
-        let base = residuals.baseAddress!
-        for order in 0...maxOrder {
-            let count = 1 << order
-            let width = blocksize >> order
-            // Even zero residuals cost at least one bit per sample or 5 escape bits.
-            if 6 + count * 4 + (count - 1) * min(5, width) >= best.bits { break }
-            var short = 6
-            var long = 6
-            var start = 0
-            for p in 0..<count {
-                let end = (p + 1) * width - predictorOrder
-                let costs = partition(base + start, end - start, allowEscape)
-                short += costs.short.bitCost
-                long += costs.long.bitCost
-                if short >= best.bits && long >= best.bits { break }
-                start = end
+        return scan(residuals.baseAddress!, blocksize, predictorOrder, 0, maxOrder, allowEscape)
+    }
+
+    /// Cheapest encoding over partition order 0 and orders `lo...hi`; ties go to the lowest order,
+    /// then to Rice over Rice2. Reads the residuals twice, whatever the number of orders: once for
+    /// the sum and width of each finest partition, once for `sum(u >> k)` at every `k` that any
+    /// partition can need. Coarser partitions add up the finer ones.
+    private static func scan(
+        _ base: UnsafePointer<Int32>, _ blocksize: Int, _ predictorOrder: Int,
+        _ lo: Int, _ hi: Int, _ allowEscape: Bool
+    ) -> (bits: Int, order: Int, rice2: Bool) {
+        withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 1 << hi) { sums in
+            withUnsafeTemporaryAllocation(of: UInt32.self, capacity: 1 << hi) { bits in
+                var finest = hi
+                var count = 1 << finest
+                var total: UInt64 = 0
+                var start = 0
+                for p in 0..<count {
+                    let end = (p + 1) * (blocksize >> finest) - predictorOrder
+                    let (sum, or) = sumAndBits(base + start, end - start)
+                    sums[p] = sum
+                    bits[p] = or
+                    total &+= sum
+                    start = end
+                }
+
+                // Rice coding everything with one parameter bounds the answer from above. An order
+                // costs at least its parameters plus one bit per sample or 5 escape bits.
+                let n = blocksize - predictorOrder
+                let k0 = firstParameter(total, n) ?? 0
+                let bound = 11 + n * (1 + k0) + Int(total >> UInt64(k0))
+                while finest > lo, finest > 0,
+                      6 + count * 4 + (count - 1) * min(5, blocksize >> finest) >= bound {
+                    count >>= 1
+                    finest -= 1
+                    halve(sums, bits, count)
+                }
+
+                var first = 14
+                var last = 0
+                for p in 0..<count {
+                    let width = p == 0 ? (blocksize >> finest) - predictorOrder : blocksize >> finest
+                    guard let k = firstParameter(sums[p], width) else { first = 0; continue }
+                    first = min(first, k)
+                    last = max(last, k + 2)
+                }
+                last = min(last, 30)
+                let span = max(1, last - first + 1)
+                return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: count * span) { shifted in
+                    start = 0
+                    for p in 0..<count {
+                        let end = (p + 1) * (blocksize >> finest) - predictorOrder
+                        shiftedSums(base + start, end - start, sums[p], first, span,
+                                    shifted.baseAddress! + p * span)
+                        start = end
+                    }
+
+                    var best = (bits: Int.max, order: 0, rice2: false)
+                    var order = finest
+                    while true {
+                        if order == 0 || order >= lo {
+                            var short = 6
+                            var long = 6
+                            for p in 0..<count {
+                                let width = p == 0 ? (blocksize >> order) - predictorOrder : blocksize >> order
+                                let row = shifted.baseAddress! + p * span - first
+                                let costs = partitionCosts(width, sums[p], bits[p], allowEscape) { row[$0] }
+                                short += costs.short.bitCost
+                                long += costs.long.bitCost
+                            }
+                            let rice2 = long < short
+                            let cost = min(short, long)
+                            if cost <= best.bits { best = (cost, order, rice2) }
+                        }
+                        if order == 0 { return best }
+                        order -= 1
+                        count >>= 1
+                        halve(sums, bits, count)
+                        for p in 0..<count {
+                            for k in 0..<span {
+                                shifted[p * span + k] = shifted[2 * p * span + k] &+ shifted[(2 * p + 1) * span + k]
+                            }
+                        }
+                    }
+                }
             }
-            if short < best.bits { best = (short, order, false) }
-            if long < best.bits { best = (long, order, true) }
         }
-        return best
+    }
+
+    @inline(__always)
+    private static func halve(
+        _ sums: UnsafeMutableBufferPointer<UInt64>, _ bits: UnsafeMutableBufferPointer<UInt32>, _ count: Int
+    ) {
+        for p in 0..<count {
+            sums[p] = sums[2 * p] &+ sums[2 * p + 1]
+            bits[p] = bits[2 * p] | bits[2 * p + 1]
+        }
+    }
+
+    /// Lowest of the three Rice parameters that can be optimal, or nil when 0 is optimal.
+    ///
+    /// For folded values u, increasing k by one saves sum(ceil((u >> k)/2)) - n bits.
+    /// This decreases monotonically. Each term differs from u / 2^(k+1) by at most
+    /// 1/2, so the minimum occurs within one of floor(log2(mean(u))), clipped
+    /// to the legal range.
+    @inline(__always)
+    private static func firstParameter(_ sum: UInt64, _ n: Int) -> Int? {
+        guard sum > UInt64(n) else { return nil }
+        return min(30, max(0, 62 - (sum / UInt64(n)).leadingZeroBitCount))
     }
 
     @inline(__always)
@@ -185,101 +247,121 @@ public enum RiceCoder {
         return shifted ^ sign
     }
 
-    /// For folded values u, increasing k by one saves sum(ceil((u >> k)/2)) - n bits.
-    /// This decreases monotonically. Each term differs from u / 2^(k+1) by at most
-    /// 1/2, so the minimum occurs within one of floor(log2(mean(u))), clipped
-    /// to the legal range. Compute both Rice methods together in two SIMD passes.
     @inline(__always)
-    private static func partition(
-        _ base: UnsafePointer<Int32>, _ n: Int, _ allowEscape: Bool
-    ) -> (short: RicePartition, long: RicePartition) {
-        var sum: UInt64 = 0
-        var largest: UInt32 = 0
+    private static func load(_ base: UnsafePointer<Int32>, _ i: Int) -> SIMD4<UInt32> {
+        zigzagSIMD4(UnsafeRawPointer(base + i).loadUnaligned(as: SIMD4<Int32>.self))
+    }
+
+    /// Sum of the folded values, and their bitwise OR, which is as wide as the largest.
+    @inline(__always)
+    private static func sumAndBits(_ base: UnsafePointer<Int32>, _ n: Int) -> (sum: UInt64, bits: UInt32) {
+        var low = SIMD2<UInt64>.zero
+        var high = SIMD2<UInt64>.zero
+        var lanes = SIMD4<UInt32>.zero
         var i = 0
-        let simdEnd = n & ~3
-        if simdEnd > 0 {
-            var sumVec = SIMD4<UInt64>.zero
-            var maxVec = SIMD4<UInt32>.zero
-            while i < simdEnd {
-                let v = SIMD4<Int32>(base[i], base[i + 1], base[i + 2], base[i + 3])
-                let u = zigzagSIMD4(v)
-                sumVec &+= SIMD4<UInt64>(truncatingIfNeeded: u)
-                maxVec.replace(with: u, where: u .> maxVec)
-                i += 4
-            }
-            sum = sumVec[0] &+ sumVec[1] &+ sumVec[2] &+ sumVec[3]
-            largest = max(max(maxVec[0], maxVec[1]), max(maxVec[2], maxVec[3]))
+        while i + 4 <= n {
+            let u = load(base, i)
+            low &+= SIMD2<UInt64>(truncatingIfNeeded: u.lowHalf)
+            high &+= SIMD2<UInt64>(truncatingIfNeeded: u.highHalf)
+            lanes |= u
+            i += 4
         }
+        var sum = (low &+ high).wrappedSum()
+        var bits = lanes[0] | lanes[1] | lanes[2] | lanes[3]
         while i < n {
             let u = zigzag(base[i])
             sum &+= UInt64(u)
-            largest = max(largest, u)
+            bits |= u
             i += 1
         }
+        return (sum, bits)
+    }
+
+    /// Stores `sum(u >> k)` for `k` in `first..<(first + count)`. `total` is `sum(u)`.
+    @inline(__always)
+    private static func shiftedSums(
+        _ base: UnsafePointer<Int32>, _ n: Int, _ total: UInt64, _ first: Int, _ count: Int,
+        _ out: UnsafeMutablePointer<UInt64>
+    ) {
+        var j = 0
+        while j < count {
+            // Four parameters per pass keep every accumulator in a register.
+            let k = UInt32(first + j)
+            let s0 = SIMD4<UInt32>(repeating: k), s1 = SIMD4<UInt32>(repeating: min(31, k + 1))
+            let s2 = SIMD4<UInt32>(repeating: min(31, k + 2)), s3 = SIMD4<UInt32>(repeating: min(31, k + 3))
+            var a: UInt64 = 0, b: UInt64 = 0, c: UInt64 = 0, d: UInt64 = 0
+            var i = 0
+            if total >> UInt64(k) <= UInt64(UInt32.max) {
+                // Bounds the sum of all lanes, so 32-bit accumulators cannot overflow.
+                var av = SIMD4<UInt32>.zero, bv = av, cv = av, dv = av
+                while i + 4 <= n {
+                    let u = load(base, i)
+                    av &+= u &>> s0
+                    bv &+= u &>> s1
+                    cv &+= u &>> s2
+                    dv &+= u &>> s3
+                    i += 4
+                }
+                a = UInt64(av.wrappedSum()); b = UInt64(bv.wrappedSum())
+                c = UInt64(cv.wrappedSum()); d = UInt64(dv.wrappedSum())
+            }
+            while i < n {
+                let u = zigzag(base[i])
+                a &+= UInt64(u &>> s0[0])
+                b &+= UInt64(u &>> s1[0])
+                c &+= UInt64(u &>> s2[0])
+                d &+= UInt64(u &>> s3[0])
+                i += 1
+            }
+            out[j] = a
+            if j + 1 < count { out[j + 1] = b }
+            if j + 2 < count { out[j + 2] = c }
+            if j + 3 < count { out[j + 3] = d }
+            j += 4
+        }
+    }
+
+    /// `sum(u >> k)`. `total` is `sum(u)`.
+    @inline(__always)
+    private static func shiftedSum(_ base: UnsafePointer<Int32>, _ n: Int, _ total: UInt64, _ k: Int) -> UInt64 {
+        var sum: UInt64 = 0
+        var i = 0
+        if total >> UInt64(k) <= UInt64(UInt32.max) {
+            let shift = SIMD4<UInt32>(repeating: UInt32(k))
+            var a = SIMD4<UInt32>.zero, b = a
+            while i + 8 <= n {
+                a &+= load(base, i) &>> shift
+                b &+= load(base, i + 4) &>> shift
+                i += 8
+            }
+            sum = UInt64((a &+ b).wrappedSum())
+        }
+        while i < n {
+            sum &+= UInt64(zigzag(base[i]) &>> UInt32(k))
+            i += 1
+        }
+        return sum
+    }
+
+    /// Best Rice and Rice2 codings of `n` residuals. `shifted(k)` returns `sum(u >> k)`.
+    @inline(__always)
+    private static func partitionCosts(
+        _ n: Int, _ sum: UInt64, _ bits: UInt32, _ allowEscape: Bool, _ shifted: (Int) -> UInt64
+    ) -> (short: RicePartition, long: RicePartition) {
         // A signed residual needs exactly as many raw bits as its folded value.
-        let width = 32 - largest.leadingZeroBitCount
+        let width = 32 - bits.leadingZeroBitCount
         let escape = allowEscape && width <= 31 ? 5 + n * width : Int.max
         var k = 0
         var cost = n + Int(sum)
-        var cost14 = 0
-        if sum > UInt64(n) {
-            let mean = sum / UInt64(n)
-            let lo = min(30, max(0, 62 - mean.leadingZeroBitCount))
-            var a: UInt64 = 0, b: UInt64 = 0, c: UInt64 = 0
-            i = 0
-            if simdEnd > 0 {
-                var aVec = SIMD4<UInt64>.zero
-                var bVec = SIMD4<UInt64>.zero
-                var cVec = SIMD4<UInt64>.zero
-                let loShift = SIMD4<UInt32>(repeating: UInt32(lo))
-                let one = SIMD4<UInt32>(repeating: 1)
-                let two = SIMD4<UInt32>(repeating: 2)
-                while i < simdEnd {
-                    let v = SIMD4<Int32>(base[i], base[i + 1], base[i + 2], base[i + 3])
-                    let q = zigzagSIMD4(v) &>> loShift
-                    aVec &+= SIMD4<UInt64>(truncatingIfNeeded: q)
-                    bVec &+= SIMD4<UInt64>(truncatingIfNeeded: q &>> one)
-                    cVec &+= SIMD4<UInt64>(truncatingIfNeeded: q &>> two)
-                    i += 4
-                }
-                a = aVec[0] &+ aVec[1] &+ aVec[2] &+ aVec[3]
-                b = bVec[0] &+ bVec[1] &+ bVec[2] &+ bVec[3]
-                c = cVec[0] &+ cVec[1] &+ cVec[2] &+ cVec[3]
-            }
-            while i < n {
-                let q = zigzag(base[i]) &>> lo
-                a &+= UInt64(q)
-                b &+= UInt64(q >> 1)
-                c &+= UInt64(q >> 2)
-                i += 1
-            }
+        if let lo = firstParameter(sum, n) {
             k = lo
-            cost = n * (1 + lo) + Int(a)
-            let next = n * (2 + lo) + Int(b)
-            if lo < 30 && next < cost { k = lo + 1; cost = next }
-            let last = n * (3 + lo) + Int(c)
-            if lo < 29 && last < cost { k = lo + 2; cost = last }
-            if k > 14 {
-                var q14: UInt64 = 0
-                i = 0
-                if simdEnd > 0 {
-                    var q14Vec = SIMD4<UInt64>.zero
-                    let s14 = SIMD4<UInt32>(repeating: 14)
-                    while i < simdEnd {
-                        let v = SIMD4<Int32>(base[i], base[i + 1], base[i + 2], base[i + 3])
-                        q14Vec &+= SIMD4<UInt64>(truncatingIfNeeded: zigzagSIMD4(v) &>> s14)
-                        i += 4
-                    }
-                    q14 = q14Vec[0] &+ q14Vec[1] &+ q14Vec[2] &+ q14Vec[3]
-                }
-                while i < n {
-                    q14 &+= UInt64(zigzag(base[i]) >> 14)
-                    i += 1
-                }
-                cost14 = 15 * n + Int(q14)
+            cost = n * (1 + lo) + Int(shifted(lo))
+            for next in (lo + 1)..<(lo + 3) where next <= 30 {
+                let total = n * (1 + next) + Int(shifted(next))
+                if total < cost { k = next; cost = total }
             }
         }
-        let shortCost = k > 14 ? cost14 : cost
+        let shortCost = k > 14 ? 15 * n + Int(shifted(14)) : cost
         let short = escape < shortCost
             ? RicePartition(parameter: 15, rawBits: width, bitCost: 4 + escape)
             : RicePartition(parameter: min(k, 14), rawBits: 0, bitCost: 4 + shortCost)
@@ -287,6 +369,14 @@ public enum RiceCoder {
             ? RicePartition(parameter: 31, rawBits: width, bitCost: 5 + escape)
             : RicePartition(parameter: k, rawBits: 0, bitCost: 5 + cost)
         return (short, long)
+    }
+
+    @inline(__always)
+    private static func partition(
+        _ base: UnsafePointer<Int32>, _ n: Int, _ allowEscape: Bool
+    ) -> (short: RicePartition, long: RicePartition) {
+        let (sum, bits) = sumAndBits(base, n)
+        return partitionCosts(n, sum, bits, allowEscape) { shiftedSum(base, n, sum, $0) }
     }
 
     /// Ultra-fast single-order-pair Rice bit estimate (order 0 and `min(4, maxOrder)`) for
@@ -306,51 +396,46 @@ public enum RiceCoder {
             maxAllowedOrder: min(maxPartitionOrder, 5)
         )
 
-        var maxU: UInt32 = 0
-        for i in 0..<residualCount {
-            let u = zigzag(rBase[i])
-            if u > maxU { maxU = u }
-        }
-        let isRice2 = (maxU >= (1 << 15))
-        let paramBits = isRice2 ? 5 : 4
-        let maxK = isRice2 ? 30 : 14
-
-        let ordersToTry: [Int] = (maxOrder >= 4) ? [0, 3, maxOrder] : (maxOrder >= 2 ? [0, maxOrder] : [0])
-        var bestBits = Int.max
-        for order in ordersToTry {
-            let partitions = 1 << order
-            let partSamples = blocksize >> order
-            var total = 6 + partitions * paramBits
-            var offset = 0
-            for p in 0..<partitions {
-                let n = (p == 0) ? (partSamples - predictorOrder) : partSamples
-                if n == 0 { continue }
-                var sum: UInt64 = 0
-                let end = offset + n
-                var i = offset
-                while i < end {
-                    sum &+= UInt64(zigzag(rBase[i]))
-                    i += 1
-                }
-                if sum == 0 {
-                    total += allowEscape ? min(n, 5) : n
-                } else {
-                    let mean = max(UInt64(1), sum / UInt64(n))
-                    let kEst = min(maxK, max(0, 63 - mean.leadingZeroBitCount))
-                    let shift = UInt32(kEst)
-                    var qSum: UInt64 = 0
-                    i = offset
-                    while i < end {
-                        qSum &+= UInt64(zigzag(rBase[i]) >> shift)
-                        i += 1
-                    }
-                    total += (qSum >= UInt64(Int.max / 2)) ? (Int.max / 2) : (Int(qSum) + n * (1 + kEst))
-                }
-                offset = end
+        let orders = maxOrder >= 4 ? [maxOrder, 3, 0] : (maxOrder >= 2 ? [maxOrder, 0] : [0])
+        let count = 1 << orders[0]
+        let width = blocksize >> orders[0]
+        return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: count) { sums in
+            var bits: UInt32 = 0
+            var start = 0
+            for p in 0..<count {
+                let end = (p + 1) * width - predictorOrder
+                let part = sumAndBits(rBase + start, end - start)
+                sums[p] = part.sum
+                bits |= part.bits
+                start = end
             }
-            if total < bestBits { bestBits = total }
+            let isRice2 = bits >= (1 << 15)
+            let paramBits = isRice2 ? 5 : 4
+            let maxK = isRice2 ? 30 : 14
+
+            var bestBits = Int.max
+            for order in orders {
+                let step = orders[0] - order
+                var total = 6 + (1 << order) * paramBits
+                var offset = 0
+                for p in 0..<(1 << order) {
+                    let end = (p + 1) * (blocksize >> order) - predictorOrder
+                    let n = end - offset
+                    var sum: UInt64 = 0
+                    for q in (p << step)..<((p + 1) << step) { sum &+= sums[q] }
+                    if sum == 0 {
+                        total += allowEscape ? min(n, 5) : n
+                    } else {
+                        let mean = max(UInt64(1), sum / UInt64(n))
+                        let k = min(maxK, max(0, 63 - mean.leadingZeroBitCount))
+                        total += Int(shiftedSum(rBase + offset, n, sum, k)) + n * (1 + k)
+                    }
+                    offset = end
+                }
+                bestBits = min(bestBits, total)
+            }
+            return bestBits
         }
-        return bestBits
     }
 
     public static func write(

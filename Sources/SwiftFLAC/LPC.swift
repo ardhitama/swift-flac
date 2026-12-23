@@ -1013,7 +1013,79 @@ public enum LPCSolver {
         return QuantizedLPC(order: order, precision: precision, shift: shift, coeffs: qCoeffs)
     }
 
-    /// Computes exact FLAC LPC residuals into `residuals[0..<(count - order)]` using SIMD4<Int64>.
+    @inline(__always)
+    private static func load(_ base: UnsafePointer<Int32>, _ i: Int) -> SIMD4<Int32> {
+        UnsafeRawPointer(base + i).loadUnaligned(as: SIMD4<Int32>.self)
+    }
+
+    @inline(__always)
+    private static func loadWide(_ base: UnsafePointer<Int32>, _ i: Int) -> SIMD4<Int64> {
+        SIMD4<Int64>(truncatingIfNeeded: load(base, i))
+    }
+
+    /// Smallest power of two no less than any magnitude in `samples`.
+    @inline(__always)
+    private static func peakMagnitude(_ samples: UnsafeBufferPointer<Int32>) -> UInt64 {
+        guard let base = samples.baseAddress else { return 1 }
+        // `v ^ (v >> 31)` is v for v >= 0 and -v - 1 otherwise.
+        var lanes = SIMD4<Int32>.zero
+        var i = 0
+        while i + 4 <= samples.count {
+            let v = load(base, i)
+            lanes |= v ^ (v &>> 31)
+            i += 4
+        }
+        var bits = lanes[0] | lanes[1] | lanes[2] | lanes[3]
+        while i < samples.count {
+            bits |= base[i] ^ (base[i] >> 31)
+            i += 1
+        }
+        return 1 << UInt64(32 - bits.leadingZeroBitCount)
+    }
+
+    /// Whether prediction sums and residuals fit in Int32 for every input up to `peak`.
+    /// A residual is at most `peak + sum(|c|) * peak` in magnitude.
+    @inline(__always)
+    private static func fitsNarrow(peak: UInt64, coeffs: [Int32]) -> Bool {
+        var gain: UInt64 = 1
+        for c in coeffs { gain += UInt64(c.magnitude) }
+        return gain * peak <= UInt64(Int32.max)
+    }
+
+    /// Residuals in 32-bit arithmetic. Requires `fitsNarrow`.
+    private static func narrowResiduals(
+        _ sBase: UnsafePointer<Int32>, _ n: Int, _ cBase: UnsafePointer<Int32>, _ order: Int,
+        _ shift: Int, _ rBase: UnsafeMutablePointer<Int32>
+    ) {
+        let shiftVec = SIMD4<Int32>(repeating: Int32(shift))
+        var i = order
+        while i + 16 <= n {
+            var a = SIMD4<Int32>.zero, b = a, c = a, d = a
+            for j in 0..<order {
+                let q = SIMD4<Int32>(repeating: cBase[j])
+                let at = i - 1 - j
+                a &+= load(sBase, at) &* q
+                b &+= load(sBase, at + 4) &* q
+                c &+= load(sBase, at + 8) &* q
+                d &+= load(sBase, at + 12) &* q
+            }
+            let out = UnsafeMutableRawPointer(rBase + (i - order))
+            out.storeBytes(of: load(sBase, i) &- (a &>> shiftVec), as: SIMD4<Int32>.self)
+            out.storeBytes(of: load(sBase, i + 4) &- (b &>> shiftVec), toByteOffset: 16, as: SIMD4<Int32>.self)
+            out.storeBytes(of: load(sBase, i + 8) &- (c &>> shiftVec), toByteOffset: 32, as: SIMD4<Int32>.self)
+            out.storeBytes(of: load(sBase, i + 12) &- (d &>> shiftVec), toByteOffset: 48, as: SIMD4<Int32>.self)
+            i += 16
+        }
+        while i < n {
+            var sum: Int32 = 0
+            for j in 0..<order { sum &+= cBase[j] &* sBase[i - 1 - j] }
+            rBase[i - order] = sBase[i] &- (sum >> Int32(shift))
+            i += 1
+        }
+    }
+
+    /// Computes exact FLAC LPC residuals into `residuals[0..<(count - order)]`, in 32-bit lanes when
+    /// every prediction sum fits and in 64-bit lanes otherwise.
     /// RFC 9639 §9.2.7.3 excludes Int32.min even though it fits in signed PCM.
     @inline(__always)
     public static func computeResiduals(
@@ -1035,44 +1107,42 @@ public enum LPCSolver {
         let minVec = SIMD4<Int64>(repeating: int32Min)
         let maxVec = SIMD4<Int64>(repeating: int32Max)
         let shiftVec = SIMD4<Int64>(repeating: Int64(shift))
+        let narrow = fitsNarrow(peak: peakMagnitude(samples), coeffs: coeffs)
 
         return coeffs.withUnsafeBufferPointer { cPtr in
             let cBase = cPtr.baseAddress!
             return residuals.withUnsafeMutableBufferPointer { rPtr in
                 let rBase = rPtr.baseAddress!
+                if narrow {
+                    narrowResiduals(sBase, n, cBase, order, shift, rBase)
+                    return true
+                }
                 var i = order
-                let simdEnd = order + ((n - order) & ~3)
-                while i < simdEnd {
-                    var sumVec = SIMD4<Int64>.zero
-                    var j = 0
-                    while j < order {
-                        let baseIdx = i - 1 - j
-                        let sv = SIMD4<Int64>(
-                            Int64(sBase[baseIdx]),
-                            Int64(sBase[baseIdx + 1]),
-                            Int64(sBase[baseIdx + 2]),
-                            Int64(sBase[baseIdx + 3])
-                        )
-                        sumVec &+= sv &* Int64(cBase[j])
-                        j += 1
+                while i + 16 <= n {
+                    var a = SIMD4<Int64>.zero, b = a, c = a, d = a
+                    for j in 0..<order {
+                        let q = SIMD4<Int64>(repeating: Int64(cBase[j]))
+                        let at = i - 1 - j
+                        a &+= loadWide(sBase, at) &* q
+                        b &+= loadWide(sBase, at + 4) &* q
+                        c &+= loadWide(sBase, at + 8) &* q
+                        d &+= loadWide(sBase, at + 12) &* q
                     }
-                    let pred = sumVec &>> shiftVec
-                    let cur = SIMD4<Int64>(
-                        Int64(sBase[i]),
-                        Int64(sBase[i + 1]),
-                        Int64(sBase[i + 2]),
-                        Int64(sBase[i + 3])
-                    )
-                    let r = cur &- pred
-                    if any(r .<= minVec) || any(r .> maxVec) {
+                    a = loadWide(sBase, i) &- (a &>> shiftVec)
+                    b = loadWide(sBase, i + 4) &- (b &>> shiftVec)
+                    c = loadWide(sBase, i + 8) &- (c &>> shiftVec)
+                    d = loadWide(sBase, i + 12) &- (d &>> shiftVec)
+                    let low = pointwiseMin(pointwiseMin(a, b), pointwiseMin(c, d))
+                    let high = pointwiseMax(pointwiseMax(a, b), pointwiseMax(c, d))
+                    if any(low .<= minVec) || any(high .> maxVec) {
                         return false
                     }
-                    let outIdx = i - order
-                    rBase[outIdx] = Int32(r[0])
-                    rBase[outIdx + 1] = Int32(r[1])
-                    rBase[outIdx + 2] = Int32(r[2])
-                    rBase[outIdx + 3] = Int32(r[3])
-                    i += 4
+                    let out = UnsafeMutableRawPointer(rBase + (i - order))
+                    out.storeBytes(of: SIMD4<Int32>(truncatingIfNeeded: a), as: SIMD4<Int32>.self)
+                    out.storeBytes(of: SIMD4<Int32>(truncatingIfNeeded: b), toByteOffset: 16, as: SIMD4<Int32>.self)
+                    out.storeBytes(of: SIMD4<Int32>(truncatingIfNeeded: c), toByteOffset: 32, as: SIMD4<Int32>.self)
+                    out.storeBytes(of: SIMD4<Int32>(truncatingIfNeeded: d), toByteOffset: 48, as: SIMD4<Int32>.self)
+                    i += 16
                 }
                 while i < n {
                     var sum: Int64 = 0
@@ -1258,44 +1328,95 @@ public enum LPCSolver {
             var activePOrder = initEnc.partitionOrder
             var bestTotal = order * minCoeffPrecision(bestCoeffs, shift: shift) + initEnc.totalBits
 
+            // 32-bit copy of `sums`, used while every candidate's sums and residuals fit.
+            let peak = peakMagnitude(samples)
+            var narrow = fitsNarrow(peak: peak, coeffs: bestCoeffs)
+            var narrowSums = narrow ? sums.map { Int32($0) } : []
+
+            /// Fills `residuals` for the coefficients plus up to three deltas in 32-bit arithmetic.
+            /// Returns false, leaving the work to the 64-bit path, when they may not fit.
+            @inline(__always)
+            func narrowEval(_ taps: Int, _ j0: Int, _ d0: Int32, _ j1: Int, _ d1: Int32,
+                            _ j2: Int, _ d2: Int32) -> Bool {
+                guard narrow else { return false }
+                var gain: UInt64 = 1 + UInt64(d0.magnitude) + UInt64(d1.magnitude) + UInt64(d2.magnitude)
+                for c in bestCoeffs { gain += UInt64(c.magnitude) }
+                guard gain * peak <= UInt64(Int32.max) else { return false }
+                let l0 = order - 1 - j0, l1 = order - 1 - j1, l2 = order - 1 - j2
+                let v0 = SIMD4<Int32>(repeating: d0), v1 = SIMD4<Int32>(repeating: d1)
+                let v2 = SIMD4<Int32>(repeating: d2), sv = SIMD4<Int32>(repeating: Int32(shift))
+                narrowSums.withUnsafeBufferPointer { sumPtr in
+                    residuals.withUnsafeMutableBufferPointer { rPtr in
+                        let sumBase = sumPtr.baseAddress!, rBase = rPtr.baseAddress!
+                        var k = 0
+                        while k < simdEnd {
+                            var sum = load(sumBase, k) &+ load(sBase, k + l0) &* v0
+                            if taps > 1 { sum &+= load(sBase, k + l1) &* v1 }
+                            if taps > 2 { sum &+= load(sBase, k + l2) &* v2 }
+                            UnsafeMutableRawPointer(rBase + k).storeBytes(
+                                of: load(sBase, k + order) &- (sum &>> sv), as: SIMD4<Int32>.self)
+                            k += 4
+                        }
+                        while k < rCount {
+                            var sum = sumBase[k] &+ sBase[k + l0] &* d0
+                            if taps > 1 { sum &+= sBase[k + l1] &* d1 }
+                            if taps > 2 { sum &+= sBase[k + l2] &* d2 }
+                            rBase[k] = sBase[k + order] &- (sum >> Int32(shift))
+                            k += 1
+                        }
+                    }
+                }
+                return true
+            }
+
+            /// Mirrors an accepted change to `sums` and `bestCoeffs`.
+            func syncNarrow() {
+                guard narrow else { return }
+                narrow = fitsNarrow(peak: peak, coeffs: bestCoeffs)
+                guard narrow else { return }
+                for k in 0..<rCount { narrowSums[k] = Int32(truncatingIfNeeded: sums[k]) }
+            }
+
             func evalSingleDelta(j: Int, delta: Int32) -> Int? {
                 let d = Int64(delta)
                 let lagBase = order - 1 - j
                 var valid = true
-                residuals.withUnsafeMutableBufferPointer { rPtr in
-                    let rBase = rPtr.baseAddress!
-                    sums.withUnsafeBufferPointer { sumPtr in
-                        let sumBase = sumPtr.baseAddress!
-                        var k = 0
-                        while k < simdEnd {
-                            let sv = SIMD4<Int64>(
-                                Int64(sBase[k + lagBase]),
-                                Int64(sBase[k + lagBase + 1]),
-                                Int64(sBase[k + lagBase + 2]),
-                                Int64(sBase[k + lagBase + 3])
-                            )
-                            let sumV = SIMD4<Int64>(sumBase[k], sumBase[k + 1], sumBase[k + 2], sumBase[k + 3])
-                            let newSum = sumV &+ (sv &* d)
-                            let cur = SIMD4<Int64>(
-                                Int64(sBase[k + order]),
-                                Int64(sBase[k + order + 1]),
-                                Int64(sBase[k + order + 2]),
-                                Int64(sBase[k + order + 3])
-                            )
-                            let r = cur &- (newSum &>> shiftVec)
-                            if any(r .<= minVec) || any(r .> maxVec) { valid = false; return }
-                            rBase[k] = Int32(r[0])
-                            rBase[k + 1] = Int32(r[1])
-                            rBase[k + 2] = Int32(r[2])
-                            rBase[k + 3] = Int32(r[3])
-                            k += 4
-                        }
-                        while k < rCount {
-                            let newSum = sumBase[k] &+ d &* Int64(sBase[k + lagBase])
-                            let r = Int64(sBase[k + order]) - (newSum >> shift)
-                            if r <= int32Min || r > int32Max { valid = false; return }
-                            rBase[k] = Int32(r)
-                            k += 1
+                if !narrowEval(1, j, delta, 0, 0, 0, 0) {
+                    residuals.withUnsafeMutableBufferPointer { rPtr in
+                        let rBase = rPtr.baseAddress!
+                        sums.withUnsafeBufferPointer { sumPtr in
+                            let sumBase = sumPtr.baseAddress!
+                            var k = 0
+                            while k < simdEnd {
+                                let sv = SIMD4<Int64>(
+                                    Int64(sBase[k + lagBase]),
+                                    Int64(sBase[k + lagBase + 1]),
+                                    Int64(sBase[k + lagBase + 2]),
+                                    Int64(sBase[k + lagBase + 3])
+                                )
+                                let sumV = SIMD4<Int64>(sumBase[k], sumBase[k + 1], sumBase[k + 2], sumBase[k + 3])
+                                let newSum = sumV &+ (sv &* d)
+                                let cur = SIMD4<Int64>(
+                                    Int64(sBase[k + order]),
+                                    Int64(sBase[k + order + 1]),
+                                    Int64(sBase[k + order + 2]),
+                                    Int64(sBase[k + order + 3])
+                                )
+                                let r = cur &- (newSum &>> shiftVec)
+                                if any(r .<= minVec) || any(r .> maxVec) { valid = false; return }
+                                rBase[k] = Int32(r[0])
+                                rBase[k + 1] = Int32(r[1])
+                                rBase[k + 2] = Int32(r[2])
+                                rBase[k + 3] = Int32(r[3])
+                                k += 4
+                            }
+                            while k < rCount {
+                                let newSum = sumBase[k] &+ d &* Int64(sBase[k + lagBase])
+                                let r = Int64(sBase[k + order]) - (newSum >> shift)
+                                if r <= int32Min || r > int32Max { valid = false; return }
+                                rBase[k] = Int32(r)
+                                k += 1
+                            }
                         }
                     }
                 }
@@ -1323,40 +1444,42 @@ public enum LPCSolver {
                 let lag1 = order - 1 - j1
                 let lag2 = order - 1 - j2
                 var valid = true
-                residuals.withUnsafeMutableBufferPointer { rPtr in
-                    let rBase = rPtr.baseAddress!
-                    sums.withUnsafeBufferPointer { sumPtr in
-                        let sumBase = sumPtr.baseAddress!
-                        var k = 0
-                        while k < simdEnd {
-                            let s1 = SIMD4<Int64>(
-                                Int64(sBase[k + lag1]), Int64(sBase[k + lag1 + 1]),
-                                Int64(sBase[k + lag1 + 2]), Int64(sBase[k + lag1 + 3])
-                            )
-                            let s2 = SIMD4<Int64>(
-                                Int64(sBase[k + lag2]), Int64(sBase[k + lag2 + 1]),
-                                Int64(sBase[k + lag2 + 2]), Int64(sBase[k + lag2 + 3])
-                            )
-                            let sumV = SIMD4<Int64>(sumBase[k], sumBase[k + 1], sumBase[k + 2], sumBase[k + 3])
-                            let newSum = sumV &+ (s1 &* dd1) &+ (s2 &* dd2)
-                            let cur = SIMD4<Int64>(
-                                Int64(sBase[k + order]), Int64(sBase[k + order + 1]),
-                                Int64(sBase[k + order + 2]), Int64(sBase[k + order + 3])
-                            )
-                            let r = cur &- (newSum &>> shiftVec)
-                            if any(r .<= minVec) || any(r .> maxVec) { valid = false; return }
-                            rBase[k] = Int32(r[0])
-                            rBase[k + 1] = Int32(r[1])
-                            rBase[k + 2] = Int32(r[2])
-                            rBase[k + 3] = Int32(r[3])
-                            k += 4
-                        }
-                        while k < rCount {
-                            let newSum = sumBase[k] &+ dd1 &* Int64(sBase[k + lag1]) &+ dd2 &* Int64(sBase[k + lag2])
-                            let r = Int64(sBase[k + order]) - (newSum >> shift)
-                            if r <= int32Min || r > int32Max { valid = false; return }
-                            rBase[k] = Int32(r)
-                            k += 1
+                if !narrowEval(2, j1, d1, j2, d2, 0, 0) {
+                    residuals.withUnsafeMutableBufferPointer { rPtr in
+                        let rBase = rPtr.baseAddress!
+                        sums.withUnsafeBufferPointer { sumPtr in
+                            let sumBase = sumPtr.baseAddress!
+                            var k = 0
+                            while k < simdEnd {
+                                let s1 = SIMD4<Int64>(
+                                    Int64(sBase[k + lag1]), Int64(sBase[k + lag1 + 1]),
+                                    Int64(sBase[k + lag1 + 2]), Int64(sBase[k + lag1 + 3])
+                                )
+                                let s2 = SIMD4<Int64>(
+                                    Int64(sBase[k + lag2]), Int64(sBase[k + lag2 + 1]),
+                                    Int64(sBase[k + lag2 + 2]), Int64(sBase[k + lag2 + 3])
+                                )
+                                let sumV = SIMD4<Int64>(sumBase[k], sumBase[k + 1], sumBase[k + 2], sumBase[k + 3])
+                                let newSum = sumV &+ (s1 &* dd1) &+ (s2 &* dd2)
+                                let cur = SIMD4<Int64>(
+                                    Int64(sBase[k + order]), Int64(sBase[k + order + 1]),
+                                    Int64(sBase[k + order + 2]), Int64(sBase[k + order + 3])
+                                )
+                                let r = cur &- (newSum &>> shiftVec)
+                                if any(r .<= minVec) || any(r .> maxVec) { valid = false; return }
+                                rBase[k] = Int32(r[0])
+                                rBase[k + 1] = Int32(r[1])
+                                rBase[k + 2] = Int32(r[2])
+                                rBase[k + 3] = Int32(r[3])
+                                k += 4
+                            }
+                            while k < rCount {
+                                let newSum = sumBase[k] &+ dd1 &* Int64(sBase[k + lag1]) &+ dd2 &* Int64(sBase[k + lag2])
+                                let r = Int64(sBase[k + order]) - (newSum >> shift)
+                                if r <= int32Min || r > int32Max { valid = false; return }
+                                rBase[k] = Int32(r)
+                                k += 1
+                            }
                         }
                     }
                 }
@@ -1389,18 +1512,20 @@ public enum LPCSolver {
                 let lag1 = order - 2 - j
                 let lag2 = order - 3 - j
                 var valid = true
-                residuals.withUnsafeMutableBufferPointer { rPtr in
-                    let rBase = rPtr.baseAddress!
-                    sums.withUnsafeBufferPointer { sumPtr in
-                        let sumBase = sumPtr.baseAddress!
-                        var k = 0
-                        while k < rCount {
-                            let comb = Int64(sBase[k + lag0]) &+ midMult &* Int64(sBase[k + lag1]) &+ Int64(sBase[k + lag2])
-                            let newSum = sumBase[k] &+ d &* comb
-                            let r = Int64(sBase[k + order]) - (newSum >> shift)
-                            if r <= int32Min || r > int32Max { valid = false; return }
-                            rBase[k] = Int32(r)
-                            k += 1
+                if !narrowEval(3, j, dir, j + 1, Int32(midMult) &* dir, j + 2, dir) {
+                    residuals.withUnsafeMutableBufferPointer { rPtr in
+                        let rBase = rPtr.baseAddress!
+                        sums.withUnsafeBufferPointer { sumPtr in
+                            let sumBase = sumPtr.baseAddress!
+                            var k = 0
+                            while k < rCount {
+                                let comb = Int64(sBase[k + lag0]) &+ midMult &* Int64(sBase[k + lag1]) &+ Int64(sBase[k + lag2])
+                                let newSum = sumBase[k] &+ d &* comb
+                                let r = Int64(sBase[k + order]) - (newSum >> shift)
+                                if r <= int32Min || r > int32Max { valid = false; return }
+                                rBase[k] = Int32(r)
+                                k += 1
+                            }
                         }
                     }
                 }
@@ -1453,6 +1578,7 @@ public enum LPCSolver {
                                 sums[k] &+= d &* Int64(sBase[k + lagBase])
                             }
                             bestCoeffs[j] &+= localBestDelta
+                            syncNarrow()
                             bestTotal = localBestCost
                             improved = true
                         }
@@ -1502,6 +1628,7 @@ public enum LPCSolver {
                                 }
                                 bestCoeffs[j] &+= bestD1
                                 bestCoeffs[j2] &+= bestD2
+                                syncNarrow()
                                 bestTotal = localBestCost
                                 improved = true
                             }
@@ -1541,6 +1668,7 @@ public enum LPCSolver {
                                 bestCoeffs[j] &+= localBestDir
                                 bestCoeffs[j + 1] &+= Int32(midMult) &* localBestDir
                                 bestCoeffs[j + 2] &+= localBestDir
+                                syncNarrow()
                                 bestTotal = localBestCost
                                 improved = true
                             }

@@ -341,6 +341,64 @@ private func exhaustiveCost(_ samples: [Int32], warmup: Int, escape: Bool) -> In
     }
 }
 
+@Test func riceSearchIsExactOnUnevenBlocks() {
+    // Levels from silence to full scale side by side need many parameters at once, make both
+    // methods win somewhere, and overflow 32-bit sums.
+    var state: UInt32 = 77
+    for (n, order, step) in [(2048, 0, 5), (2048, 12, 11), (1152, 8, 3), (2048, 32, 31)] {
+        for part in [16, 256, n] {
+            var r = [Int32]()
+            for i in order..<n {
+                state = state &* 1664525 &+ 1013904223
+                let depth = (i / part * step + step) % 33
+                r.append(depth == 0 ? 0 : max(Int32(bitPattern: state) >> Int32(32 - depth), -Int32.max))
+            }
+            let expected = exhaustiveCost(r, warmup: order, escape: true)
+            r.withUnsafeBufferPointer { ptr in
+                let best = RiceCoder.optimize(residuals: ptr, blocksize: n, predictorOrder: order, maxPartitionOrder: 15)
+                #expect(best.totalBits == expected)
+                #expect(best.partitions.reduce(6) { $0 + $1.bitCost } == expected)
+                #expect(RiceCoder.estimateBitsNearOrder(
+                    residuals: ptr, blocksize: n, predictorOrder: order,
+                    centerOrder: best.partitionOrder, maxPartitionOrder: 15
+                ) == expected)
+                var writer = BitWriter()
+                RiceCoder.write(best, residuals: ptr, blocksize: n, predictorOrder: order, to: &writer)
+                #expect(writer.totalBits == expected)
+            }
+        }
+    }
+}
+
+@Test func residualsMatchWideArithmeticAroundTheInt32Limit() {
+    // Magnitudes run from well inside 32-bit prediction sums to well past them.
+    var state: UInt32 = 5
+    func next(_ bits: Int) -> Int32 {
+        state = state &* 1664525 &+ 1013904223
+        return Int32(bitPattern: state) >> Int32(32 - bits)
+    }
+    for order in [1, 2, 7, 12, 32] {
+        for bits in [8, 16, 20, 24, 32] {
+            for precision in [2, 8, 12, 15] {
+                var samples = (0..<150).map { _ in next(bits) }
+                samples[75] = .min >> Int32(32 - bits)
+                let qlp = QuantizedLPC(order: order, precision: precision, shift: precision - 1,
+                                       coeffs: (0..<order).map { _ in next(precision) })
+                var residuals: [Int32] = []
+                var expected: [Int32] = []
+                let fits = samples.withUnsafeBufferPointer {
+                    LPCSolver.computeResiduals(samples: $0, count: $0.count, qlp: qlp, into: &residuals)
+                }
+                let wideFits = samples.map(Int64.init).withUnsafeBufferPointer {
+                    LPCSolver.computeResidualsWide(samples: $0, count: $0.count, qlp: qlp, into: &expected)
+                }
+                #expect(fits == wideFits)
+                if fits && wideFits { #expect(residuals == expected) }
+            }
+        }
+    }
+}
+
 @Test func wavReaderRejectsUnrepresentableRateAndDuplicateData() throws {
     // A single mono 16-bit PCM sample.
     var bytes = Array("RIFF".utf8) + [38, 0, 0, 0] + Array("WAVEfmt ".utf8)
@@ -531,6 +589,25 @@ func ultraKeepsTheSmallerFitAndVerifiesTheResult(blockSize: Int) throws {
     let decoded = try FLACDecoder.decode(data: encoded.data)
     #expect(decoded.audio.channels == audio.channels)
     #expect(decoded.md5Verified)
+}
+
+@Test(arguments: [AccelerationMode.auto, .cpu])
+func boundarySearchShrinksSubsetSweeps(acceleration: AccelerationMode) throws {
+    // The best block length changes all along a sweep, so its frame boundaries fall on no grid.
+    // Splitting, merging and nudging frames one by one (1.0.3) stopped at 4669 bytes.
+    let n = 12_000
+    let pcm: [Int32] = (0..<n).map { i in
+        let t = Double(i) / Double(n)
+        let cycles = (50 * t + 3950 * t * t / 2) * Double(n) / 44_100
+        return Int32((20_000 * sin(2 * .pi * cycles)).rounded())
+    }
+    let audio = AudioBuffer(sampleRate: 44_100, bitsPerSample: 16, channels: [pcm])
+    let encoded = FLACEncoder.encode(audio: audio, config: EncoderConfig(subset: true, acceleration: acceleration))
+    #expect(encoded.data.count < 4580)
+    #expect(encoded.stats.maxBlockSize <= 4608)
+    let decoded = try FLACDecoder.decode(data: encoded.data)
+    #expect(decoded.md5Verified)
+    #expect(decoded.audio.channels == audio.channels)
 }
 
 @Test func mlOptimizerAndAdvisorProduceValidImprovedModels() {

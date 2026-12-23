@@ -47,6 +47,13 @@ public enum FLACEncoder {
         let length: Int
     }
 
+    /// A candidate frame with its screened and, once encoded, actual payload size in bytes.
+    private struct FrameEdge: Sendable {
+        let plan: FramePlan
+        let fast: Int?
+        var actual: Int?
+    }
+
     private typealias EncodedPlan = (data: Data, stats: EncodeStats, plan: [FramePlan])
 
     private struct CachedSubframePayload: Sendable {
@@ -61,6 +68,7 @@ public enum FLACEncoder {
     private final class FrameEncodingCache: @unchecked Sendable {
         private let lock = NSLock()
         private var optimal: [FramePlan: CachedSubframePayload] = [:]
+        private var optimalPayloadBytes: [FramePlan: Int] = [:]
         private var fastPayloadBytes: [FramePlan: Int] = [:]
 
         func getOptimal(_ plan: FramePlan) -> CachedSubframePayload? {
@@ -72,19 +80,38 @@ public enum FLACEncoder {
         func setOptimal(_ plan: FramePlan, value: CachedSubframePayload) {
             lock.lock()
             optimal[plan] = value
+            optimalPayloadBytes[plan] = value.payloadBytes.count
             lock.unlock()
         }
 
-        // No rendering needed to compare plans. Every stored cost already
-        // includes the subframe headers and the final byte padding.
-        func payloadSizes(includeScreening: Bool) -> [FramePlan: Int] {
+        func getOptimalPayloadBytes(_ plan: FramePlan) -> Int? {
             lock.lock()
             defer { lock.unlock() }
-            var sizes = includeScreening ? fastPayloadBytes : [:]
-            for (plan, payload) in optimal {
-                sizes[plan] = min(sizes[plan] ?? Int.max, payload.payloadBytes.count)
+            return optimalPayloadBytes[plan]
+        }
+
+        /// Drops the encoded bytes of all other frames but keeps their sizes. A released frame
+        /// that is needed after all is encoded again, with the same result.
+        func releasePayloads(keeping plans: Set<FramePlan>) {
+            lock.lock()
+            defer { lock.unlock() }
+            optimal = optimal.filter { plans.contains($0.key) }
+        }
+
+        /// Every frame with a known size, in path order. No rendering is needed to compare
+        /// plans: sizes already include the subframe headers and the final byte padding.
+        func edges(includeScreening: Bool) -> [FrameEdge] {
+            lock.lock()
+            let actual = optimalPayloadBytes
+            let fast = fastPayloadBytes
+            lock.unlock()
+            var edges = actual.map { FrameEdge(plan: $0.key, fast: fast[$0.key], actual: $0.value) }
+            if includeScreening {
+                for (plan, size) in fast where actual[plan] == nil {
+                    edges.append(FrameEdge(plan: plan, fast: size, actual: nil))
+                }
             }
-            return sizes
+            return edges.sorted { ($0.plan.start, $0.plan.length) < ($1.plan.start, $1.plan.length) }
         }
 
         func getFastPayloadBytes(_ plan: FramePlan) -> Int? {
@@ -499,7 +526,7 @@ public enum FLACEncoder {
 
             if doRefine, let currentResult = result {
                 try context.checkCancelled()
-                context.report(fraction: 0.92, stage: "Refining", force: true)
+                context.report(fraction: 0.90, stage: "Refining", force: true)
                 if config.subset && !isLongStream, let plan = shortSubsetPlan(
                     audio: audio, config: config, byteLimit: currentResult.data.count
                 ) {
@@ -509,23 +536,16 @@ public enum FLACEncoder {
                     )
                 }
 
-                // A discarded split, merge or fixed plan may contain the best
-                // frames for part of the signal. Probe the mixed path first,
-                // then recompute using the actual payloads of all finalists.
-                if !isLongStream {
-                    if let probe = bestCachedPlan(
-                        audio: audio, config: config, sizes: frameCache.payloadSizes(includeScreening: true),
-                        byteLimit: currentResult.data.count
-                    ) {
-                        let missing = probe.filter { frameCache.getOptimal($0) == nil }
-                        _ = try encodeFramesList(
-                            audio: audio, plan: missing, isVariable: true,
-                            config: config, cache: frameCache, context: context
-                        )
-                    }
-                }
+                // A discarded split, merge or fixed plan may contain the best frames for
+                // part of the signal, and small boundary moves can still pay off. Search
+                // both, then recompute using the actual payloads of all finalists.
+                try refineFraming(
+                    audio: audio, config: config, currentPlan: currentResult.plan,
+                    cache: frameCache, context: context, progressRange: 0.90...0.93
+                )
+                let edges = frameCache.edges(includeScreening: false)
                 if let plan = bestCachedPlan(
-                    audio: audio, config: config, sizes: frameCache.payloadSizes(includeScreening: false),
+                    audio: audio, config: config, edges: edges, sizes: edges.map { $0.actual! },
                     byteLimit: currentResult.data.count
                 ) {
                     let fixed = isFixedCompatible(plan: plan)
@@ -713,19 +733,19 @@ public enum FLACEncoder {
         return plan
     }
 
-    /// Shortest path over candidate subframes. Arc costs use sample numbers
+    /// Shortest path over candidate subframes, given in path order. Arc costs use sample numbers
     /// even for former fixed frames. Keep the original fixed streams eligible
     /// separately, because their frame numbers may have shorter encodings.
     private static func bestCachedPlan(
-        audio: AudioBuffer, config: EncoderConfig, sizes: [FramePlan: Int], byteLimit: Int
+        audio: AudioBuffer, config: EncoderConfig, edges: [FrameEdge], sizes: [Int], byteLimit: Int
     ) -> [FramePlan]? {
         let total = audio.frameCount
         let minimum = config.minimumBlockSize
         let maximum = config.blockSizeLimit(sampleRate: audio.sampleRate)
-        let edges = sizes.sorted { ($0.key.start, $0.key.length) < ($1.key.start, $1.key.length) }
         var costs = [0: 42] // magic + STREAMINFO, before optional metadata
         var predecessor = [Int: FramePlan]()
-        for (edge, payloadSize) in edges {
+        for (i, payloadSize) in sizes.enumerated() {
+            let edge = edges[i].plan
             let end = edge.start + edge.length
             guard let prefix = costs[edge.start], edge.length <= maximum,
                   edge.length >= minimum || end == total else { continue }
@@ -754,6 +774,145 @@ public enum FLACEncoder {
             return fixedSize < byteLimit ? path : nil
         }
         return size < byteLimit ? path : nil
+    }
+
+    /// Encodes more candidate frames around the best cached plan for `bestCachedPlan` to choose from.
+    ///
+    /// Encoding a frame takes about a hundred times longer than screening it. So each round finds
+    /// the shortest path over actual sizes where known and corrected estimates elsewhere, then
+    /// encodes the frames on that path that were only estimated. In between, frames with moved
+    /// boundaries are screened around the path, first in coarse and then in fine steps. Long
+    /// streams move one end of a frame at a time, in two rounds per step size, which finds about
+    /// three quarters of the savings in less than half the time.
+    private static func refineFraming(
+        audio: AudioBuffer, config: EncoderConfig, currentPlan: [FramePlan],
+        cache: FrameEncodingCache, context: EncodeContext, progressRange: ClosedRange<Double>
+    ) throws {
+        let isLongStream = config.longStreamMode
+        let schedule = [[256, 512, 1024, 2048], [64, 128, 256, 512], [16, 32, 64, 128], [4, 8, 16, 32], [1, 2, 3]]
+            .flatMap { isLongStream ? [$0, $0] : [$0] } + [[]]
+        let span = progressRange.upperBound - progressRange.lowerBound
+        for (stage, steps) in schedule.enumerated() {
+            context.report(
+                fraction: progressRange.lowerBound + span * Double(stage) / Double(schedule.count),
+                stage: "Refining", force: true
+            )
+            var edges = cache.edges(includeScreening: true)
+            var path: [FramePlan] = []
+            for _ in 0..<(steps.isEmpty ? 4 : 2) {
+                try context.checkCancelled()
+                guard let candidate = bestCachedPlan(
+                    audio: audio, config: config, edges: edges, sizes: estimatedSizes(edges), byteLimit: Int.max
+                ) else { return }
+                path = candidate
+                let missing = path.filter { cache.getOptimalPayloadBytes($0) == nil }
+                if missing.isEmpty { break }
+                _ = try encodeFramesList(
+                    audio: audio, plan: missing, isVariable: true, config: config, cache: cache, context: context
+                )
+                for i in edges.indices where edges[i].actual == nil {
+                    edges[i].actual = cache.getOptimalPayloadBytes(edges[i].plan)
+                }
+            }
+
+            let known = edges.filter { $0.actual != nil }
+            let best = bestCachedPlan(
+                audio: audio, config: config, edges: known, sizes: known.map { $0.actual! }, byteLimit: Int.max
+            ) ?? []
+            cache.releasePayloads(keeping: Set(currentPlan + best))
+
+            let moved = movedFrames(around: path, steps: steps, bothEnds: !isLongStream, audio: audio, config: config)
+                .filter { cache.getFastPayloadBytes($0) == nil }
+            DispatchQueue.concurrentPerform(iterations: moved.count) { i in
+                if context.isCancelled() { return }
+                _ = encodeFrameBytesFast(
+                    audio: audio, start: moved[i].start, length: moved[i].length,
+                    frameOrSampleNumber: UInt64(moved[i].start), isVariable: true, config: config, cache: cache
+                )
+            }
+        }
+    }
+
+    /// Legal frames that replace one frame of `path`, or join two, with one end or (if `bothEnds`)
+    /// both ends moved by a step.
+    private static func movedFrames(
+        around path: [FramePlan], steps: [Int], bothEnds: Bool, audio: AudioBuffer, config: EncoderConfig
+    ) -> [FramePlan] {
+        guard !steps.isEmpty else { return [] }
+        let total = audio.frameCount
+        let limit = config.blockSizeLimit(sampleRate: audio.sampleRate)
+        let shifts = [0] + steps.flatMap { [-$0, $0] }
+        let cuts = [0] + path.map { $0.start + $0.length }
+        func moves(of cut: Int) -> [Int] { cut == 0 || cut == total ? [cut] : shifts.map { cut + $0 } }
+        var frames = Set<FramePlan>()
+        for i in cuts.indices {
+            for j in (i + 1)..<(i + 3) where j < cuts.count {
+                for start in moves(of: cuts[i]) where start >= 0 {
+                    for end in moves(of: cuts[j]) where end <= total && (bothEnds || start == cuts[i] || end == cuts[j]) {
+                        let length = end - start
+                        if length <= limit && length >= (end == total ? 16 : config.minimumBlockSize) {
+                            frames.insert(FramePlan(start: start, length: length))
+                        }
+                    }
+                }
+            }
+        }
+        return Array(frames)
+    }
+
+    /// Actual sizes where known. Elsewhere, the screened size times the actual/screened ratio of
+    /// encoded frames of similar length, corrected by those covering nearly the same samples.
+    private static func estimatedSizes(_ edges: [FrameEdge]) -> [Int] {
+        @Sendable func bucket(_ length: Int) -> Int { Int.bitWidth - (length - 1).leadingZeroBitCount }
+        var actualSum = [Double](repeating: 0, count: 17)
+        var fastSum = actualSum
+        for edge in edges {
+            guard let actual = edge.actual, let fast = edge.fast else { continue }
+            actualSum[bucket(edge.plan.length)] += Double(actual)
+            fastSum[bucket(edge.plan.length)] += Double(fast)
+        }
+        let allFast = fastSum.reduce(0, +)
+        let mean = allFast > 0 ? actualSum.reduce(0, +) / allFast : 1
+        let ratios = zip(actualSum, fastSum).map { $1 > 0 ? $0 / $1 : mean }
+        let known = edges.compactMap { edge -> (start: Int, end: Int, error: Double)? in
+            guard let actual = edge.actual, let fast = edge.fast, fast > 0 else { return nil }
+            return (edge.plan.start, edge.plan.start + edge.plan.length,
+                    Double(actual) / Double(fast) - ratios[bucket(edge.plan.length)])
+        }
+
+        let chunk = 1024
+        let slices = LockedTrialSlices<Int>(count: (edges.count + chunk - 1) / chunk)
+        DispatchQueue.concurrentPerform(iterations: (edges.count + chunk - 1) / chunk) { c in
+            slices.set(c, edges[(c * chunk)..<min(edges.count, (c + 1) * chunk)].map { edge in
+                if let actual = edge.actual { return actual }
+                let start = edge.plan.start
+                let length = edge.plan.length
+                // Only frames sharing more than half of their joint span count, so no start can
+                // be further away than the length.
+                var low = 0
+                var high = known.count
+                while low < high {
+                    let middle = (low + high) / 2
+                    if known[middle].start < start - length { low = middle + 1 } else { high = middle }
+                }
+                var sum = 0.0
+                var weight = 0.01
+                while low < known.count, known[low].start < start + length {
+                    let other = known[low]
+                    low += 1
+                    let shared = min(start + length, other.end) - max(start, other.start)
+                    let joint = max(start + length, other.end) - min(start, other.start)
+                    guard 2 * shared > joint else { continue }
+                    let overlap = Double(shared) / Double(joint)
+                    let w = pow(overlap, 8)
+                    sum += w * other.error
+                    weight += w
+                }
+                let ratio = ratios[bucket(length)] + sum / weight
+                return Int((Double(edge.fast!) * ratio).rounded())
+            })
+        }
+        return slices.flatten()
     }
 
     private final class LockedIntArray: @unchecked Sendable {
